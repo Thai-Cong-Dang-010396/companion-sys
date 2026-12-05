@@ -1,0 +1,91 @@
+param(
+    [string]$ServerUrl = "https://127.0.0.1:8443",
+    [int]$AgentPort = 17890,
+    [string]$LocalToken = "ogk-local-dev-token",
+    [string]$PairCode = "",
+    [string]$DeviceName = $env:COMPUTERNAME,
+    [switch]$WithUi,
+    [switch]$StrictSsl
+)
+
+$ErrorActionPreference = "Stop"
+
+$RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$BackendDir = Join-Path $RootDir "backend"
+$VenvDir = Join-Path $BackendDir ".venv"
+$PythonExe = Join-Path $VenvDir "Scripts\python.exe"
+
+Write-Host "=== Khoi dong nhanh May cua Tre (OGK-Agent 127.0.0.1:$AgentPort) ===" -ForegroundColor Cyan
+
+if (-not (Test-Path $PythonExe)) {
+    Write-Host "[1/3] Tao Python virtualenv tai $VenvDir ..." -ForegroundColor Yellow
+    python -m venv $VenvDir
+    & $PythonExe -m pip install --upgrade pip
+    & $PythonExe -m pip install -r (Join-Path $BackendDir "requirements.txt")
+}
+
+$EnvFile = Join-Path $BackendDir ".env"
+if (-not (Test-Path $EnvFile)) {
+    Copy-Item (Join-Path $BackendDir ".env.example") $EnvFile
+}
+
+$env:OGK_AGENT_HOST = "127.0.0.1"
+$env:OGK_AGENT_PORT = "$AgentPort"
+$env:OGK_LOCAL_TOKEN = $LocalToken
+$env:OGK_AGENT_SERVER_URL = $ServerUrl
+$env:OGK_VERIFY_SSL = $(if ($StrictSsl) { "true" } else { "false" })
+
+Write-Host ""
+Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+Write-Host " OGK-Agent Local HTTP : http://127.0.0.1:$AgentPort" -ForegroundColor Green
+Write-Host " X-OGK-Local-Token    : $LocalToken" -ForegroundColor White
+Write-Host " Ket noi OGK-Server   : $ServerUrl" -ForegroundColor Green
+Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+Write-Host ""
+
+if ($WithUi) {
+    if (-not (Test-Path (Join-Path $RootDir "node_modules"))) {
+        Push-Location $RootDir
+        npm install
+        Pop-Location
+    }
+    Start-Process powershell -ArgumentList @(
+        "-NoExit",
+        "-Command",
+        "Set-Location '$RootDir'; npm run dev"
+    )
+    Write-Host "Da mo Frontend UI tai http://localhost:3000 -> chon tab 'May cua Tre (Agent)'" -ForegroundColor Yellow
+}
+
+if ($PairCode -ne "") {
+    Start-Job -ScriptBlock {
+        param($Port, $Token, $Code, $DevName)
+        $Url = "http://127.0.0.1:$Port/api/v1/agent/enroll"
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+                $Health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -Method GET -TimeoutSec 2
+                if ($Health.status -eq "ok") {
+                    $Body = @{ code = $Code; deviceName = $DevName } | ConvertTo-Json
+                    $Paired = Invoke-RestMethod -Uri $Url -Method POST `
+                        -Headers @{ "X-OGK-Local-Token" = $Token; "Content-Type" = "application/json" } `
+                        -Body $Body
+                    Write-Host ""
+                    Write-Host "[GHEP DOI THANH CONG] Device ID moi: $($Paired.deviceId)" -ForegroundColor Green
+                    Write-Host "Hay nhap Device ID '$($Paired.deviceId)' tren App Phu huynh!" -ForegroundColor Cyan
+                    return
+                }
+            } catch {
+                # Cho Agent khoi dong xong
+            }
+        }
+        Write-Warning "Khong the tu dong ghep doi voi ma $Code. Kiem tra ket noi toi Server."
+    } -ArgumentList $AgentPort, $LocalToken, $PairCode, $DeviceName | Out-Null
+}
+
+Push-Location $BackendDir
+try {
+    & $PythonExe -m ogk_agent.windows_service run-local
+} finally {
+    Pop-Location
+}

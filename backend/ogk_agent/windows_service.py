@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+import threading
+
+import uvicorn
+
+from ogk_agent.config import AgentSettings, get_agent_settings
+from ogk_agent.dns_proxy import LocalDnsProxyServer
+from ogk_agent.local_api import create_agent_local_app
+from ogk_agent.local_store import AgentLocalStore, new_idempotency_key
+from ogk_agent.process_monitor import scan_and_enforce_processes  # noqa: F401
+from ogk_agent.sync_worker import AgentSyncWorker, build_dns_policy_from_store
+from ogk_agent.system_enforcer import SystemDnsAndDohEnforcer
+from ogk_shared.activity_events import extract_second_level_domain
+from ogk_shared.schemas import TelemetryEventInput, utc_iso
+from ogk_shared.win_asyncio import (
+    enable_windows_vt_console,
+    install_windows_proactor_exception_filter,
+)
+
+logger = logging.getLogger("ogk_agent.service")
+
+FORBIDDEN_STEALTH_FLAGS = frozenset(
+    {"--stealth", "--hidden", "--silent-hide", "--no-indicator", "--hide-tray"}
+)
+
+
+def enforce_anti_stealth_and_privileges(
+    settings: AgentSettings,
+    *,
+    argv: list[str] | None = None,
+    indicator_available: bool = True,
+) -> None:
+    """Anti-abuse & local privilege guard: never allow stealth mode; self-halt if indicator unavailable."""
+    args = [a.strip().lower() for a in (argv if argv is not None else sys.argv)]
+    for flag in FORBIDDEN_STEALTH_FLAGS:
+        if any(a == flag or a.startswith(f"{flag}=") for a in args):
+            raise SystemExit(
+                f"Từ chối khởi động OGK-Agent: cờ '{flag}' vi phạm chính sách chống lạm dụng (không hỗ trợ chế độ ẩn)."
+            )
+
+    if not settings.require_visible_indicator or not indicator_available:
+        raise SystemExit(
+            "Tự dừng OGK-Agent: không thể hiển thị biểu tượng/chỉ báo công khai cho người dùng."
+        )
+
+    data_dir = settings.resolved_db_path.parent
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            mode = data_dir.stat().st_mode & 0o777
+            if mode & 0o022:
+                data_dir.chmod(0o700)
+        except OSError:
+            pass
+
+
+def _create_dns_proxy(store: AgentLocalStore, settings) -> LocalDnsProxyServer:
+    def _on_blocked_domain(event: dict) -> None:
+        raw_domain = str(event.get("domain") or event.get("categoryId") or "unknown")
+        sld = extract_second_level_domain(raw_domain)
+        store.enqueue_event(
+            TelemetryEventInput(
+                idempotencyKey=new_idempotency_key("dns-blk"),
+                eventType="web_blocked",
+                occurredAt=str(event.get("timestamp") or utc_iso()),
+                subject=sld,
+                domainCategory=str(event.get("categoryName") or "Lọc web"),
+                details={
+                    "categoryId": event.get("categoryId"),
+                    "domain": sld,
+                    "summary": f"DNS Proxy 127.0.0.1:53 chặn {sld} ({event.get('categoryName')})",
+                },
+            )
+        )
+
+    def _on_domain_query(event: dict) -> None:
+        raw_domain = str(event.get("domain") or "unknown")
+        sld = extract_second_level_domain(raw_domain)
+        store.enqueue_activity_event(
+            event_type="domain_query",
+            subject=sld,
+            duration_sec=0,
+            occurred_at=str(event.get("timestamp") or utc_iso()),
+        )
+
+    return LocalDnsProxyServer(
+        host=settings.resolved_dns_host,
+        port=settings.dns_port,
+        upstream_host=settings.upstream_dns,
+        upstream_port=settings.upstream_dns_port,
+        policy_provider=lambda: build_dns_policy_from_store(store, settings),
+        on_blocked_domain=_on_blocked_domain,
+        on_domain_query=_on_domain_query,
+    )
+
+
+async def _run_agent_runtime() -> None:
+    install_windows_proactor_exception_filter()
+    settings = get_agent_settings()
+    enforce_anti_stealth_and_privileges(settings)
+    store = AgentLocalStore(
+        settings.resolved_db_path,
+        encryption_key=settings.resolved_local_encryption_key(),
+    )
+    dns_proxy = _create_dns_proxy(store, settings)
+    worker = AgentSyncWorker(store, settings, dns_proxy=dns_proxy)
+    app = create_agent_local_app(
+        settings=settings, store=store, sync_worker=worker, dns_proxy=dns_proxy
+    )
+
+    enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
+    if settings.dns_enabled:
+        await dns_proxy.start()
+        if settings.system_dns_enforce:
+            sys_status = enforcer.apply(
+                dns_port=dns_proxy.bound_port or settings.dns_port,
+                dns_proxy_running=dns_proxy.running,
+            )
+            dns_proxy.system_enforcement_status = {
+                **sys_status,
+                "processKillEnabled": bool(settings.enforce_process_kill),
+                "nativeBlockPopupEnabled": bool(settings.native_block_popup),
+                "blockDohEndpoints": bool(settings.block_doh_endpoints),
+            }
+
+    uvicorn_config = uvicorn.Config(
+        app,
+        host=settings.resolved_host,
+        port=settings.port,
+        log_level="info",
+    )
+    server = uvicorn.Server(uvicorn_config)
+
+    async def _serve_http() -> None:
+        try:
+            await server.serve()
+        finally:
+            worker.stop()
+
+    try:
+        await asyncio.gather(
+            _serve_http(),
+            worker.run_background_loops(),
+        )
+    finally:
+        worker.stop()
+        if dns_proxy.system_enforcement_status.get("systemDnsEnforced"):
+            enforcer.restore()
+        await dns_proxy.stop()
+        store.close()
+
+
+def run_foreground() -> None:
+    enable_windows_vt_console()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    try:
+        asyncio.run(_run_agent_runtime())
+    except KeyboardInterrupt:
+        pass
+
+
+if sys.platform == "win32":
+    import servicemanager  # type: ignore[import-not-found]
+    import win32event  # type: ignore[import-not-found]
+    import win32service  # type: ignore[import-not-found]
+    import win32serviceutil  # type: ignore[import-not-found]
+
+    class OgkAgentWindowsService(win32serviceutil.ServiceFramework):
+        _svc_name_ = "OGKAgentService"
+        _svc_display_name_ = "Nguoi Ban Dong Hanh (OGK-Agent)"
+        _svc_description_ = (
+            "Dich vu nen chay duoi quyen SYSTEM bao ve chinh sach thoi gian, "
+            "loc ung dung/DNS 127.0.0.1:53 va cung cap API cuc bo cho giao dien Tre."
+        )
+
+        def __init__(self, args):
+            super().__init__(args)
+            self.hWaitStop = win32event.CreateEvent(None, 0, 0, None)
+            self._loop: asyncio.AbstractEventLoop | None = None
+            self._worker: AgentSyncWorker | None = None
+            self._dns_proxy: LocalDnsProxyServer | None = None
+            self._uvicorn_server: uvicorn.Server | None = None
+
+        def SvcStop(self) -> None:
+            self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
+            if self._worker:
+                self._worker.stop()
+            if self._uvicorn_server:
+                self._uvicorn_server.should_exit = True
+            win32event.SetEvent(self.hWaitStop)
+
+        def SvcDoRun(self) -> None:
+            servicemanager.LogMsg(
+                servicemanager.EVENTLOG_INFORMATION_TYPE,
+                servicemanager.PYS_SERVICE_STARTED,
+                (self._svc_name_, ""),
+            )
+            self._run_service_loop()
+
+        def _run_service_loop(self) -> None:
+            settings = get_agent_settings()
+            enforce_anti_stealth_and_privileges(settings)
+            store = AgentLocalStore(
+                settings.resolved_db_path,
+                encryption_key=settings.resolved_local_encryption_key(),
+            )
+            self._dns_proxy = _create_dns_proxy(store, settings)
+            self._worker = AgentSyncWorker(store, settings, dns_proxy=self._dns_proxy)
+            app = create_agent_local_app(
+                settings=settings,
+                store=store,
+                sync_worker=self._worker,
+                dns_proxy=self._dns_proxy,
+            )
+            config = uvicorn.Config(
+                app,
+                host=settings.resolved_host,
+                port=settings.port,
+                log_level="info",
+            )
+            self._uvicorn_server = uvicorn.Server(config)
+            self._uvicorn_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+            async def _serve_service_http() -> None:
+                assert self._uvicorn_server is not None
+                assert self._worker is not None
+                try:
+                    await self._uvicorn_server.serve()
+                finally:
+                    self._worker.stop()
+
+            async def _service_main() -> None:
+                assert self._worker is not None
+                enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
+                if settings.dns_enabled and self._dns_proxy is not None:
+                    await self._dns_proxy.start()
+                    if settings.system_dns_enforce:
+                        sys_status = enforcer.apply(
+                            dns_port=self._dns_proxy.bound_port or settings.dns_port,
+                            dns_proxy_running=self._dns_proxy.running,
+                        )
+                        self._dns_proxy.system_enforcement_status = {
+                            **sys_status,
+                            "processKillEnabled": bool(settings.enforce_process_kill),
+                            "nativeBlockPopupEnabled": bool(settings.native_block_popup),
+                            "blockDohEndpoints": bool(settings.block_doh_endpoints),
+                        }
+                try:
+                    await asyncio.gather(
+                        _serve_service_http(),
+                        self._worker.run_background_loops(),
+                    )
+                finally:
+                    self._worker.stop()
+                    if (
+                        self._dns_proxy is not None
+                        and self._dns_proxy.system_enforcement_status.get("systemDnsEnforced")
+                    ):
+                        enforcer.restore()
+                    if self._dns_proxy is not None:
+                        await self._dns_proxy.stop()
+
+            def _runner() -> None:
+                self._loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(self._loop)
+                install_windows_proactor_exception_filter(self._loop)
+                try:
+                    self._loop.run_until_complete(_service_main())
+                finally:
+                    self._loop.close()
+                    store.close()
+
+            thread = threading.Thread(target=_runner, daemon=True)
+            thread.start()
+            win32event.WaitForSingleObject(self.hWaitStop, win32event.INFINITE)
+            thread.join(timeout=10.0)
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "run-local":
+        run_foreground()
+        return
+
+    if sys.platform == "win32":
+        import win32serviceutil  # type: ignore[import-not-found]
+
+        if len(sys.argv) == 1:
+            import servicemanager  # type: ignore[import-not-found]
+
+            servicemanager.Initialize()
+            servicemanager.PrepareToHostSingle(OgkAgentWindowsService)
+            servicemanager.StartServiceCtrlDispatcher()
+        else:
+            win32serviceutil.HandleCommandLine(OgkAgentWindowsService)
+    else:
+        print(
+            "Non-Windows environment detected; starting OGK-Agent in foreground mode (127.0.0.1)."
+        )
+        run_foreground()
+
+
+if __name__ == "__main__":
+    main()

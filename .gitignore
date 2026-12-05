@@ -1,0 +1,29 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# TLS certificates & private keys
+certs/
+*.pem
+*.key
+
+# Python & SQLite WAL runtime artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+
+# IDE & Hệ điều hành
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
