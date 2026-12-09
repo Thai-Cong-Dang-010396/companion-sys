@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import subprocess
 import sys
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,7 +14,8 @@ from typing import Any
 logger = logging.getLogger("ogk_agent.system_enforcer")
 
 _LINUX_RESOLV_CONF = Path("/etc/resolv.conf")
-_DOH_POLICY_DOMAINS_BACKUP_NAME = "system_dns_backup.json"
+_DNS_BACKUP_FILENAME = "system_dns_backup.json"
+_LOOPBACK_DNS_ADDRS = frozenset({"127.0.0.1", "::1"})
 
 
 @dataclass
@@ -21,6 +24,9 @@ class SystemEnforcementStatus:
     isElevated: bool
     systemDnsEnforced: bool
     dohBrowserPolicyEnforced: bool
+    ipv6DnsHandled: bool = False
+    ipv6DnsMode: str | None = None
+    backupPresent: bool = False
     dnsServerConfigured: str | None = None
     adaptersUpdated: list[str] = field(default_factory=list)
     lastAppliedAt: str | None = None
@@ -46,10 +52,126 @@ def is_process_elevated() -> bool:
 
 def _backup_path(data_dir: Path) -> Path:
     data_dir.mkdir(parents=True, exist_ok=True)
-    return data_dir / _DOH_POLICY_DOMAINS_BACKUP_NAME
+    return data_dir / _DNS_BACKUP_FILENAME
 
 
-def _run_powershell(script: str, timeout: float = 10.0) -> tuple[int, str, str]:
+def sanitize_dns_servers(servers: list[Any] | tuple[Any, ...] | None) -> list[str]:
+    """Filters to valid non-loopback IPv4/IPv6 DNS server addresses for safe backup/restore."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in servers or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            addr = ipaddress.ip_address(text)
+        except ValueError:
+            continue
+        norm = str(addr)
+        if norm in _LOOPBACK_DNS_ADDRS or norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(norm)
+    return cleaned
+
+
+def build_windows_apply_dns_script(*, ipv6_proxy_listening: bool = False) -> str:
+    """Builds the PowerShell script that backs up IPv4+IPv6 DNS and routes active adapters through local proxy."""
+    # Always configure ::1 alongside 127.0.0.1 so IPv6-enabled Windows networks never bypass
+    # local filtering via router-advertised ISP IPv6 DNS servers.
+    target_servers = "@('127.0.0.1', '::1')" if ipv6_proxy_listening else "@('127.0.0.1', '::1')"
+    return f"""
+$ErrorActionPreference = 'Stop'
+$adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }})
+if ($adapters.Count -eq 0) {{
+    $adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback|Pseudo' }})
+}}
+$backup = @()
+$updated = @()
+foreach ($ad in $adapters) {{
+    $cfg4 = Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    $cfg6 = Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue
+    $ipv4List = @($cfg4.ServerAddresses) | Where-Object {{ $_ -and $_ -ne '127.0.0.1' }}
+    $ipv6List = @($cfg6.ServerAddresses) | Where-Object {{ $_ -and $_ -ne '::1' }}
+    $backup += @{{
+        ifIndex = [int]$ad.ifIndex
+        name = [string]$ad.Name
+        servers = @($ipv4List)
+        ipv4Servers = @($ipv4List)
+        ipv6Servers = @($ipv6List)
+    }}
+    Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses {target_servers}
+    $updated += [string]$ad.Name
+}}
+ipconfig /flushdns | Out-Null
+@{{ backup = $backup; updated = $updated }} | ConvertTo-Json -Depth 5
+""".strip()
+
+
+def build_windows_restore_dns_commands(entries: list[dict[str, Any]]) -> list[str]:
+    """Builds deterministic, validated PowerShell restore commands for backed-up adapters."""
+    commands: list[str] = []
+    for item in entries:
+        try:
+            if_idx = int(item.get("ifIndex") or 0)
+        except (TypeError, ValueError):
+            continue
+        if if_idx <= 0:
+            continue
+        ipv4_orig = sanitize_dns_servers(item.get("ipv4Servers") or item.get("servers") or [])
+        ipv6_orig = sanitize_dns_servers(item.get("ipv6Servers") or [])
+        combined = sanitize_dns_servers([*ipv4_orig, *ipv6_orig])
+        # Always reset first so any loopback IPv4/IPv6 ('127.0.0.1', '::1') is cleared back to DHCP/RA
+        commands.append(
+            f"Set-DnsClientServerAddress -InterfaceIndex {if_idx} -ResetServerAddresses"
+        )
+        if combined:
+            addr_expr = ",".join(f"'{s}'" for s in combined)
+            commands.append(
+                f"Set-DnsClientServerAddress -InterfaceIndex {if_idx} -ServerAddresses @({addr_expr})"
+            )
+    return commands
+
+
+def build_windows_disable_doh_script() -> str:
+    return r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$chromiumPaths = @(
+    'HKLM:\SOFTWARE\Policies\Google\Chrome',
+    'HKLM:\SOFTWARE\Policies\Microsoft\Edge',
+    'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave-Browser',
+    'HKLM:\SOFTWARE\Policies\Chromium'
+)
+foreach ($p in $chromiumPaths) {
+    if (-not (Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
+    Set-ItemProperty -Path $p -Name 'DnsOverHttpsMode' -Value 'off' -Type String
+    Set-ItemProperty -Path $p -Name 'BuiltInDnsClientEnabled' -Value 0 -Type DWord
+}
+$ff = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS'
+if (-not (Test-Path $ff)) { New-Item -Path $ff -Force | Out-Null }
+Set-ItemProperty -Path $ff -Name 'Enabled' -Value 0 -Type DWord
+Set-ItemProperty -Path $ff -Name 'Locked' -Value 1 -Type DWord
+""".strip()
+
+
+def build_windows_clear_doh_script() -> str:
+    return r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$chromiumPaths = @(
+    'HKLM:\SOFTWARE\Policies\Google\Chrome',
+    'HKLM:\SOFTWARE\Policies\Microsoft\Edge',
+    'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave-Browser',
+    'HKLM:\SOFTWARE\Policies\Chromium'
+)
+foreach ($p in $chromiumPaths) {
+    Remove-ItemProperty -Path $p -Name 'DnsOverHttpsMode'
+    Remove-ItemProperty -Path $p -Name 'BuiltInDnsClientEnabled'
+}
+Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS' -Recurse -Force
+""".strip()
+
+
+def _run_powershell(script: str, timeout: float = 12.0) -> tuple[int, str, str]:
     proc = subprocess.run(
         [
             "powershell.exe",
@@ -69,140 +191,172 @@ def _run_powershell(script: str, timeout: float = 10.0) -> tuple[int, str, str]:
 
 class SystemDnsAndDohEnforcer:
     """
-    Applies and restores REAL OS-level DNS routing (127.0.0.1) and Browser DoH disablement
-    on the child's computer so browsers and apps actually flow through OGK-Agent's local DNS proxy.
+    Applies and restores REAL OS-level DNS routing (127.0.0.1 + IPv6 loopback guard)
+    and Browser DoH disablement on the child's computer so browsers and apps flow
+    through OGK-Agent's local DNS proxy at 127.0.0.1:53.
 
     Safety invariants:
-    - Always saves prior DNS settings before modifying adapters/resolv.conf and supports clean restore.
-    - Gracefully degrades with actionable diagnostics if started without Administrator/root rights.
+    - Always backs up prior IPv4 + IPv6 DNS settings before altering adapters and never overwrites
+      an existing backup with loopback addresses.
+    - Cleanly restores original DNS + removes browser DoH policies on stop or uninstall.
     """
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
+        self._lock = threading.Lock()
         self._last_status = SystemEnforcementStatus(
             platform=sys.platform,
             isElevated=is_process_elevated(),
             systemDnsEnforced=False,
             dohBrowserPolicyEnforced=False,
+            backupPresent=self.has_backup(),
         )
+
+    def has_backup(self) -> bool:
+        try:
+            return (self.data_dir / _DNS_BACKUP_FILENAME).exists()
+        except OSError:
+            return False
 
     def get_status(self) -> dict[str, Any]:
         self._last_status.isElevated = is_process_elevated()
+        self._last_status.backupPresent = self.has_backup()
         return self._last_status.to_dict()
 
-    def apply(self, *, dns_port: int = 53, dns_proxy_running: bool = True) -> dict[str, Any]:
+    def apply(
+        self,
+        *,
+        dns_port: int = 53,
+        dns_proxy_running: bool = True,
+        ipv6_proxy_listening: bool = False,
+    ) -> dict[str, Any]:
         from datetime import datetime, timezone
 
-        elevated = is_process_elevated()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        status = SystemEnforcementStatus(
-            platform=sys.platform,
-            isElevated=elevated,
-            systemDnsEnforced=False,
-            dohBrowserPolicyEnforced=False,
-            lastAppliedAt=now_iso,
-        )
-
-        if not dns_proxy_running or int(dns_port) != 53:
-            status.lastError = (
-                "DNS hệ thống Windows/Linux yêu cầu cổng chuẩn 53 trên 127.0.0.1 "
-                "(chạy OGK-Agent với quyền SYSTEM/Administrator để chiếm cổng 53 và chuyển DNS hệ điều hành)."
+        with self._lock:
+            elevated = is_process_elevated()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            status = SystemEnforcementStatus(
+                platform=sys.platform,
+                isElevated=elevated,
+                systemDnsEnforced=False,
+                dohBrowserPolicyEnforced=False,
+                ipv6DnsHandled=False,
+                backupPresent=self.has_backup(),
+                lastAppliedAt=now_iso,
             )
+
+            if not dns_proxy_running or int(dns_port) != 53:
+                status.lastError = (
+                    "DNS hệ thống Windows/Linux yêu cầu cổng chuẩn 53 trên 127.0.0.1 "
+                    "(chạy OGK-Agent với quyền SYSTEM/Administrator để chiếm cổng 53 và chuyển DNS hệ điều hành)."
+                )
+                self._last_status = status
+                return status.to_dict()
+
+            if not elevated:
+                status.lastError = (
+                    "OGK-Agent chưa có quyền Administrator/SYSTEM nên chưa thể tự động đổi DNS card mạng "
+                    "hoặc ghi policy tắt DoH của trình duyệt."
+                )
+                self._last_status = status
+                return status.to_dict()
+
+            if sys.platform == "win32":
+                self._apply_windows(status, ipv6_proxy_listening=ipv6_proxy_listening)
+            elif sys.platform.startswith("linux"):
+                self._apply_linux(status)
+            else:
+                status.lastError = f"Chưa hỗ trợ tự động cấu hình DNS hệ thống trên nền tảng {sys.platform}."
+
+            status.backupPresent = self.has_backup()
             self._last_status = status
             return status.to_dict()
-
-        if not elevated:
-            status.lastError = (
-                "OGK-Agent chưa có quyền Administrator/SYSTEM nên chưa thể tự động đổi DNS card mạng "
-                "hoặc ghi policy tắt DoH của trình duyệt."
-            )
-            self._last_status = status
-            return status.to_dict()
-
-        if sys.platform == "win32":
-            self._apply_windows(status)
-        elif sys.platform.startswith("linux"):
-            self._apply_linux(status)
-        else:
-            status.lastError = f"Chưa hỗ trợ tự động cấu hình DNS hệ thống trên nền tảng {sys.platform}."
-
-        self._last_status = status
-        return status.to_dict()
 
     def restore(self) -> dict[str, Any]:
-        elevated = is_process_elevated()
-        if not elevated:
-            self._last_status.isElevated = False
-            self._last_status.lastError = "Cần quyền Administrator/root để khôi phục DNS gốc."
+        with self._lock:
+            elevated = is_process_elevated()
+            if not elevated:
+                self._last_status.isElevated = False
+                self._last_status.backupPresent = self.has_backup()
+                self._last_status.lastError = "Cần quyền Administrator/root để khôi phục DNS gốc."
+                return self._last_status.to_dict()
+
+            if sys.platform == "win32":
+                self._restore_windows()
+            elif sys.platform.startswith("linux"):
+                self._restore_linux()
+
+            self._last_status.isElevated = True
+            self._last_status.systemDnsEnforced = False
+            self._last_status.dohBrowserPolicyEnforced = False
+            self._last_status.ipv6DnsHandled = False
+            self._last_status.ipv6DnsMode = None
+            self._last_status.dnsServerConfigured = None
+            self._last_status.adaptersUpdated = []
+            self._last_status.backupPresent = self.has_backup()
+            self._last_status.lastError = None
             return self._last_status.to_dict()
 
-        if sys.platform == "win32":
-            self._restore_windows()
-        elif sys.platform.startswith("linux"):
-            self._restore_linux()
-
-        self._last_status.systemDnsEnforced = False
-        self._last_status.dohBrowserPolicyEnforced = False
-        self._last_status.dnsServerConfigured = None
-        return self._last_status.to_dict()
-
-    def _apply_windows(self, status: SystemEnforcementStatus) -> None:
+    def _apply_windows(
+        self,
+        status: SystemEnforcementStatus,
+        *,
+        ipv6_proxy_listening: bool = False,
+    ) -> None:
         backup_file = _backup_path(self.data_dir)
-        ps_backup_and_set = r"""
-$ErrorActionPreference = 'Stop'
-$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
-$backup = @()
-$updated = @()
-foreach ($ad in $adapters) {
-    $cfg = Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-    $backup += @{
-        ifIndex = $ad.ifIndex
-        name = $ad.Name
-        servers = @($cfg.ServerAddresses)
-    }
-    Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @('127.0.0.1')
-    $updated += $ad.Name
-}
-ipconfig /flushdns | Out-Null
-@{ backup = $backup; updated = $updated } | ConvertTo-Json -Depth 4
-"""
+        ps_backup_and_set = build_windows_apply_dns_script(
+            ipv6_proxy_listening=ipv6_proxy_listening
+        )
         try:
             rc, out, err = _run_powershell(ps_backup_and_set)
             if rc != 0:
                 status.lastError = err or "Không thể cập nhật DNS card mạng Windows."
                 return
             data = json.loads(out or "{}")
+            raw_backup = data.get("backup", [])
+            if isinstance(raw_backup, dict):
+                raw_backup = [raw_backup]
             if not backup_file.exists():
+                sanitized_backup: list[dict[str, Any]] = []
+                for entry in raw_backup or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    ipv4_list = sanitize_dns_servers(
+                        entry.get("ipv4Servers") or entry.get("servers") or []
+                    )
+                    ipv6_list = sanitize_dns_servers(entry.get("ipv6Servers") or [])
+                    sanitized_backup.append(
+                        {
+                            "ifIndex": int(entry.get("ifIndex") or 0),
+                            "name": str(entry.get("name") or ""),
+                            "servers": ipv4_list,
+                            "ipv4Servers": ipv4_list,
+                            "ipv6Servers": ipv6_list,
+                        }
+                    )
                 backup_file.write_text(
-                    json.dumps(data.get("backup", []), ensure_ascii=False, indent=2),
+                    json.dumps(sanitized_backup, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
-            updated_names = [str(n) for n in (data.get("updated") or [])]
+            raw_updated = data.get("updated") or []
+            if isinstance(raw_updated, str):
+                raw_updated = [raw_updated]
+            updated_names = [str(n) for n in raw_updated if str(n).strip()]
             status.adaptersUpdated = updated_names
             status.systemDnsEnforced = len(updated_names) > 0
-            status.dnsServerConfigured = "127.0.0.1"
+            status.ipv6DnsHandled = len(updated_names) > 0
+            status.ipv6DnsMode = "loopback_ipv6" if ipv6_proxy_listening else "loopback_guard"
+            status.dnsServerConfigured = (
+                "127.0.0.1, ::1" if ipv6_proxy_listening else "127.0.0.1"
+            )
+            status.backupPresent = backup_file.exists()
         except Exception as exc:
             status.lastError = f"Lỗi cấu hình DNS Windows: {exc}"
             return
 
-        # Disable browser DoH bypass on Chrome, Edge, Firefox via HKLM Policies
-        ps_doh = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-$paths = @(
-    'HKLM:\SOFTWARE\Policies\Google\Chrome',
-    'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
-)
-foreach ($p in $paths) {
-    if (-not (Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
-    Set-ItemProperty -Path $p -Name 'DnsOverHttpsMode' -Value 'off' -Type String
-}
-$ff = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS'
-if (-not (Test-Path $ff)) { New-Item -Path $ff -Force | Out-Null }
-Set-ItemProperty -Path $ff -Name 'Enabled' -Value 0 -Type DWord
-Set-ItemProperty -Path $ff -Name 'Locked' -Value 1 -Type DWord
-"""
+        # Disable browser DoH bypass on Chrome, Edge, Brave, Chromium & Firefox via HKLM Policies
         try:
-            rc_doh, _, err_doh = _run_powershell(ps_doh)
+            rc_doh, _, err_doh = _run_powershell(build_windows_disable_doh_script())
             if rc_doh == 0:
                 status.dohBrowserPolicyEnforced = True
             else:
@@ -215,34 +369,23 @@ Set-ItemProperty -Path $ff -Name 'Locked' -Value 1 -Type DWord
         try:
             if backup_file.exists():
                 entries = json.loads(backup_file.read_text(encoding="utf-8"))
-                for item in entries:
-                    if_idx = int(item.get("ifIndex") or 0)
-                    servers = [str(s) for s in (item.get("servers") or []) if str(s).strip() and str(s) != "127.0.0.1"]
-                    if if_idx <= 0:
-                        continue
-                    if servers:
-                        addr_expr = ",".join(f"'{s}'" for s in servers)
-                        cmd = f"Set-DnsClientServerAddress -InterfaceIndex {if_idx} -ServerAddresses @({addr_expr})"
-                    else:
-                        cmd = f"Set-DnsClientServerAddress -InterfaceIndex {if_idx} -ResetServerAddresses"
-                    _run_powershell(cmd)
+                if isinstance(entries, dict):
+                    entries = [entries]
+                cmds = build_windows_restore_dns_commands(entries or [])
+                if cmds:
+                    _run_powershell("\n".join(cmds))
                 backup_file.unlink(missing_ok=True)
             else:
                 _run_powershell(
-                    "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses }"
+                    "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback|Pseudo' } | "
+                    "ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses }"
                 )
             _run_powershell("ipconfig /flushdns | Out-Null")
         except Exception as exc:
             logger.warning("Failed to restore Windows DNS: %s", exc)
 
-        ps_clear_doh = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Google\Chrome' -Name 'DnsOverHttpsMode'
-Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name 'DnsOverHttpsMode'
-Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS' -Recurse -Force
-"""
         try:
-            _run_powershell(ps_clear_doh)
+            _run_powershell(build_windows_clear_doh_script())
         except Exception:
             pass
 
@@ -250,21 +393,25 @@ Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS' -Recurs
         backup_file = _backup_path(self.data_dir)
         try:
             if _LINUX_RESOLV_CONF.exists() and not backup_file.exists():
-                backup_file.write_text(
-                    json.dumps(
-                        {"resolv_conf": _LINUX_RESOLV_CONF.read_text(encoding="utf-8", errors="ignore")},
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
+                existing_conf = _LINUX_RESOLV_CONF.read_text(
+                    encoding="utf-8", errors="ignore"
                 )
+                if "Managed by OGK-Agent local DNS proxy" not in existing_conf:
+                    backup_file.write_text(
+                        json.dumps({"resolv_conf": existing_conf}, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
             _LINUX_RESOLV_CONF.write_text(
                 "# Managed by OGK-Agent local DNS proxy\nnameserver 127.0.0.1\noptions edns0\n",
                 encoding="utf-8",
             )
             subprocess.run(["resolvectl", "flush-caches"], capture_output=True, timeout=3.0)
             status.systemDnsEnforced = True
+            status.ipv6DnsHandled = True
+            status.ipv6DnsMode = "loopback_guard"
             status.dnsServerConfigured = "127.0.0.1"
             status.adaptersUpdated = ["resolv.conf"]
+            status.backupPresent = backup_file.exists()
         except Exception as exc:
             status.lastError = f"Không thể cập nhật /etc/resolv.conf: {exc}"
 
@@ -275,7 +422,10 @@ Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS' -Recurs
             ):
                 policy_dir.mkdir(parents=True, exist_ok=True)
                 (policy_dir / "ogk_doh_off.json").write_text(
-                    json.dumps({"DnsOverHttpsMode": "off"}), encoding="utf-8"
+                    json.dumps(
+                        {"DnsOverHttpsMode": "off", "BuiltInDnsClientEnabled": False}
+                    ),
+                    encoding="utf-8",
                 )
             ff_dir = Path("/etc/firefox/policies")
             ff_dir.mkdir(parents=True, exist_ok=True)
@@ -303,5 +453,7 @@ Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS' -Recurs
             ):
                 if p.exists():
                     p.unlink(missing_ok=True)
+            subprocess.run(["resolvectl", "flush-caches"], capture_output=True, timeout=3.0)
         except Exception as exc:
             logger.warning("Failed to restore Linux DNS/DoH settings: %s", exc)
+

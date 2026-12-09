@@ -22,6 +22,7 @@ import {
   Pencil,
   PhoneCall,
   Plus,
+  PlusCircle,
   Puzzle,
   Radio,
   RefreshCw,
@@ -94,6 +95,7 @@ interface ParentAppProps {
   onSelectTab: (tab: ParentTab) => void;
   apps: AppRule[];
   onToggleApp: (id: string, options?: BlockActionOptions) => Promise<void> | void;
+  onRescanApps?: () => Promise<void> | void;
   webCategories: WebCategoryRule[];
   onChangeWebPolicy: (
     id: string,
@@ -304,6 +306,7 @@ export function ParentApp({
   onSelectTab,
   apps,
   onToggleApp,
+  onRescanApps,
   webCategories,
   onChangeWebPolicy,
   safeSearchEnabled,
@@ -1466,7 +1469,7 @@ export function ParentApp({
             {graceRemainingSeconds > 0 && (
               <div
                 role="status"
-                className="rounded-2xl bg-[#FFFBEB] border-2 border-[#F59E0B] px-4 py-3.5 flex items-center justify-between gap-3"
+                className="rounded-2xl bg-[#FFFBEB] border-2 border-[#F59E0B] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
                 <div className="flex items-start gap-3">
                   <div className="w-9 h-9 rounded-xl bg-[#FEF3C7] text-[#B45309] flex items-center justify-center shrink-0 mt-0.5">
@@ -1481,6 +1484,19 @@ export function ParentApp({
                     </p>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  disabled={pendingActionKey === 'remote-add_minutes_15'}
+                  onClick={() => handleRemoteClick('add_minutes_15')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0369A1] text-white text-[13px] font-semibold transition-colors cursor-pointer shrink-0 self-start sm:self-center disabled:opacity-60"
+                >
+                  {pendingActionKey === 'remote-add_minutes_15' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <PlusCircle className="w-3.5 h-3.5" />
+                  )}
+                  <span>+15 phút khẩn</span>
+                </button>
               </div>
             )}
 
@@ -1514,15 +1530,30 @@ export function ParentApp({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={pendingActionKey === 'remote-unlock'}
-                  onClick={() => handleRemoteClick('unlock')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-[13px] font-semibold transition-colors cursor-pointer shrink-0 self-start sm:self-center disabled:opacity-60"
-                >
-                  <Unlock className="w-3.5 h-3.5" />
-                  <span>Mở khóa máy ngay</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
+                  <button
+                    type="button"
+                    disabled={pendingActionKey === 'remote-add_minutes_15'}
+                    onClick={() => handleRemoteClick('add_minutes_15')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0369A1] text-white text-[13px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {pendingActionKey === 'remote-add_minutes_15' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <PlusCircle className="w-3.5 h-3.5" />
+                    )}
+                    <span>+15 phút khẩn</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pendingActionKey === 'remote-unlock'}
+                    onClick={() => handleRemoteClick('unlock')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-[13px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>Mở khóa máy ngay</span>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1796,24 +1827,41 @@ export function ParentApp({
                 </p>
               </div>
 
-              {/* Interactive Category Filter */}
-              <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-white border border-[#DFEAEE] self-start">
-                {['Tất cả', 'Học tập', 'Trình duyệt', 'Giải trí', 'Game'].map(
-                  (cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setAppFilter(cat)}
-                      className={`px-3 py-1.5 rounded-lg text-[12.5px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                        appFilter === cat
-                          ? 'bg-[#0F766E] text-white'
-                          : 'text-[#475569] hover:text-[#102A43] hover:bg-[#F1F6F9]'
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  )
+              {/* Interactive Category Filter + Rescan Real Machine */}
+              <div className="flex flex-wrap items-center gap-2 self-start">
+                {onRescanApps && (
+                  <button
+                    type="button"
+                    onClick={() => void onRescanApps()}
+                    disabled={pendingActionKey === 'rescan-apps'}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#F0FDFA] hover:bg-[#CCFBF1]/70 border border-[#99F6E4] text-[#0F766E] text-[12.5px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {pendingActionKey === 'rescan-apps' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Quét lại ứng dụng trên máy trẻ</span>
+                  </button>
                 )}
+                <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-white border border-[#DFEAEE]">
+                  {['Tất cả', 'Học tập', 'Trình duyệt', 'Giải trí', 'Game'].map(
+                    (cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setAppFilter(cat)}
+                        className={`px-3 py-1.5 rounded-lg text-[12.5px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                          appFilter === cat
+                            ? 'bg-[#0F766E] text-white'
+                            : 'text-[#475569] hover:text-[#102A43] hover:bg-[#F1F6F9]'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    )
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1836,11 +1884,29 @@ export function ParentApp({
                     <div className="flex items-start gap-3.5 min-w-0">
                       <AppIconTile type={app.iconType} />
                       <div className="min-w-0">
-                        <div className="font-semibold text-[15px] text-[#102A43] truncate">
-                          {app.name}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[15px] text-[#102A43] truncate">
+                            {app.name}
+                          </span>
+                          {app.runningNow && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ECFDF5] border border-[#A7F3D0] text-[11px] font-semibold text-[#047857]">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] animate-pulse" />
+                              Đang chạy
+                            </span>
+                          )}
+                          {app.source === 'os_discovery' && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#F0FDFA] border border-[#99F6E4] text-[11px] font-semibold text-[#0F766E]">
+                              Lấy từ máy trẻ
+                            </span>
+                          )}
+                          {app.source === 'seed' && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FFFBEB] border border-[#FDE68A] text-[11px] font-semibold text-[#B45309]">
+                              Chờ Agent đồng bộ máy thật
+                            </span>
+                          )}
                         </div>
-                        <div className="text-[12.5px] text-[#64748B] mt-0.5 font-mono-num">
-                          {app.verification}
+                        <div className="text-[12.5px] text-[#64748B] mt-0.5 font-mono-num break-all">
+                          {app.executablePaths?.[0] || app.verification}
                         </div>
                         {((app.executableNames && app.executableNames.length > 0) ||
                           (app.sha256Hashes && app.sha256Hashes.length > 0)) && (
@@ -2617,7 +2683,11 @@ export function ParentApp({
                   {dnsStats?.systemEnforcement && (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#F0FDFA] border border-[#99F6E4] text-[#0F766E] text-[11.5px] font-semibold">
                       {dnsStats.systemEnforcement.systemDnsEnforced
-                        ? 'DNS OS đang chạy thật'
+                        ? `DNS OS${dnsStats.systemEnforcement.ipv6DnsHandled ? ' (IPv4+IPv6)' : ''} · ${
+                            dnsStats.systemEnforcement.dohBrowserPolicyEnforced
+                              ? 'Tắt DoH trình duyệt · '
+                              : ''
+                          }Khôi phục khi tắt`
                         : 'Diệt .exe SHA-256 + DNS proxy'}
                     </span>
                   )}
@@ -3838,23 +3908,72 @@ export function ParentApp({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={pendingActionKey === 'remote-unlock'}
-                  onClick={() => handleRemoteClick('unlock')}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-[13px] font-semibold transition-colors cursor-pointer shrink-0 self-start sm:self-center disabled:opacity-60"
-                >
-                  {pendingActionKey === 'remote-unlock' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Unlock className="w-3.5 h-3.5" />
+                <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
+                  {quotaLocked && (
+                    <button
+                      type="button"
+                      disabled={pendingActionKey === 'remote-add_minutes_15'}
+                      onClick={() => handleRemoteClick('add_minutes_15')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0369A1] text-white text-[13px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      {pendingActionKey === 'remote-add_minutes_15' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <PlusCircle className="w-3.5 h-3.5" />
+                      )}
+                      <span>+15 phút khẩn</span>
+                    </button>
                   )}
-                  <span>Mở khóa máy ngay</span>
-                </button>
+                  <button
+                    type="button"
+                    disabled={pendingActionKey === 'remote-unlock'}
+                    onClick={() => handleRemoteClick('unlock')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-[13px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {pendingActionKey === 'remote-unlock' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Unlock className="w-3.5 h-3.5" />
+                    )}
+                    <span>Mở khóa máy ngay</span>
+                  </button>
+                </div>
               </div>
             )}
 
             <div className="bg-white rounded-2xl border border-[#DFEAEE] p-5 space-y-3.5 shadow-[0_2px_10px_rgba(16,42,67,0.03)]">
+              <div className="rounded-xl border border-[#BAE6FD] bg-[#F0F9FF]/70 p-4 flex items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <RemoteIconTile type="add_minutes_15" />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-display font-bold text-[15px] text-[#102A43]">
+                        Cộng thêm 15 phút (Lệnh khẩn)
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-[#E0F2FE] text-[#0369A1] text-[11px] font-bold">
+                        Tức thì &lt; 5 giây
+                      </span>
+                    </div>
+                    <div className="text-[13px] text-[#475569]">
+                      Cộng ngay +15 phút vào hạn mức hôm nay (tự mở khóa nếu vừa hết giờ) để con làm nốt bài.
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={pendingActionKey === 'remote-add_minutes_15'}
+                  onClick={() => handleRemoteClick('add_minutes_15')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0369A1] text-white text-[13.5px] font-semibold transition-colors cursor-pointer shrink-0 disabled:opacity-60"
+                >
+                  {pendingActionKey === 'remote-add_minutes_15' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <PlusCircle className="w-3.5 h-3.5" />
+                  )}
+                  <span>Cộng +15 phút</span>
+                </button>
+              </div>
+
               <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3.5 min-w-0">
                   <RemoteIconTile type="break_15" />

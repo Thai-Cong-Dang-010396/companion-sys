@@ -16,6 +16,7 @@ from ogk_server.models import (
     ChildProfileModel,
     ChildRequestModel,
     Device,
+    DeviceAppRule,
     DeviceRefreshToken,
     ParentSessionModel,
     ParentUser,
@@ -49,6 +50,7 @@ from ogk_shared.schemas import (
     CategoryDistributionItemSchema,
     ChildRequestSchema,
     DeviceSummaryInfoSchema,
+    DiscoveredAppSchema,
     OgkStateSnapshotSchema,
     ParentReportSummarySchema,
     PolicyBundleSchema,
@@ -670,7 +672,10 @@ def is_device_paired(db: Session, device: Device) -> bool:
 
 
 def serialize_apps(device: Device) -> list[AppRuleSchema]:
-    ordered = sorted(device.apps, key=lambda a: a.pk)
+    ordered = sorted(
+        device.apps,
+        key=lambda a: (0 if bool(getattr(a, "running_now", False)) else 1, a.pk),
+    )
     result: list[AppRuleSchema] = []
     for a in ordered:
         try:
@@ -683,6 +688,14 @@ def serialize_apps(device: Device) -> list[AppRuleSchema]:
             )
         except Exception:
             sha256_hashes = []
+        try:
+            executable_paths = [
+                str(p)
+                for p in json.loads(getattr(a, "executable_paths_json", "[]") or "[]")
+                if p
+            ]
+        except Exception:
+            executable_paths = []
         result.append(
             AppRuleSchema(
                 id=a.app_id,
@@ -694,12 +707,204 @@ def serialize_apps(device: Device) -> list[AppRuleSchema]:
                 iconType=a.icon_type,  # type: ignore[arg-type]
                 executableNames=executables,
                 sha256Hashes=sha256_hashes,
+                executablePaths=executable_paths,
                 blockReason=a.block_reason,
                 blockDurationLabel=a.block_duration_label,
                 blockUntil=utc_iso(a.block_until) if a.block_until else None,
+                source=str(getattr(a, "source", "seed") or "seed"),
+                runningNow=bool(getattr(a, "running_now", False)),
             )
         )
     return result
+
+
+def sync_discovered_apps_for_device(
+    db: Session,
+    device: Device,
+    discovered_apps: list[DiscoveredAppSchema],
+    *,
+    max_apps: int = 80,
+) -> bool:
+    """
+    Replaces untouched sample seed rules with genuine applications discovered on the
+    child's real OS while preserving Parent-configured blocks, custom rules, and overrides.
+    Returns True if any DeviceAppRule rows changed.
+    """
+    if not discovered_apps:
+        return False
+
+    existing_rows = (
+        db.query(DeviceAppRule)
+        .filter(DeviceAppRule.device_id == device.id)
+        .order_by(DeviceAppRule.pk.asc())
+        .all()
+    )
+
+    def _is_untouched_seed(row: DeviceAppRule) -> bool:
+        if (getattr(row, "source", "seed") or "seed") != "seed":
+            return False
+        if row.block_reason is not None:
+            return False
+        if row.enabled:
+            return True
+        return row.app_id == "app-chat" and "C:\\Apps\\Chat\\chat.exe" in (
+            row.verification or ""
+        )
+
+    def _row_exes(row: DeviceAppRule) -> list[str]:
+        try:
+            return [str(e).lower() for e in json.loads(row.executables_json or "[]") if e]
+        except Exception:
+            return []
+
+    def _row_hashes(row: DeviceAppRule) -> list[str]:
+        try:
+            return normalize_sha256_list(
+                json.loads(getattr(row, "sha256_hashes_json", "[]") or "[]")
+            )
+        except Exception:
+            return []
+
+    def _row_paths(row: DeviceAppRule) -> list[str]:
+        try:
+            return [
+                str(p)
+                for p in json.loads(getattr(row, "executable_paths_json", "[]") or "[]")
+                if p
+            ]
+        except Exception:
+            return []
+
+    def _build_verification(
+        exe_path: str | None, exe_name: str, sha: str | None
+    ) -> str:
+        base = exe_path or exe_name
+        if sha:
+            return f"{base} · SHA-256: {sha[:12]}..."
+        return base
+
+    by_id = {r.app_id: r for r in existing_rows}
+    matched_ids: set[str] = set()
+    changed = False
+
+    for item in discovered_apps[: max(1, int(max_apps))]:
+        exe_name = (item.executableName or "").strip().lower()
+        if not exe_name:
+            continue
+        exe_path = (item.executablePath or "").strip() or None
+        sha = (item.sha256 or "").strip().lower() or None
+
+        matched: DeviceAppRule | None = by_id.get(item.appId)
+        if matched is None and sha:
+            for r in existing_rows:
+                if sha in _row_hashes(r):
+                    matched = r
+                    break
+        if matched is None:
+            for r in existing_rows:
+                if exe_name in _row_exes(r):
+                    matched = r
+                    break
+
+        if matched is not None:
+            if matched.app_id in matched_ids:
+                continue
+            matched_ids.add(matched.app_id)
+            exes = list(dict.fromkeys([*_row_exes(matched), exe_name]))
+            hashes = list(
+                dict.fromkeys(_row_hashes(matched) + ([sha] if sha else []))
+            )
+            paths = list(
+                dict.fromkeys(([exe_path] if exe_path else []) + _row_paths(matched))
+            )
+            was_seed = (getattr(matched, "source", "seed") or "seed") == "seed"
+            next_name = (item.name or matched.name) if was_seed else matched.name
+            next_cat = (item.category or matched.category) if was_seed else matched.category
+            next_icon = (item.iconType or matched.icon_type) if was_seed else matched.icon_type
+            next_verif = _build_verification(exe_path, exe_name, sha)
+            next_source = (
+                "parent_custom"
+                if getattr(matched, "source", "") == "parent_custom"
+                else "os_discovery"
+            )
+            next_running = bool(item.running)
+            next_sched = (
+                matched.schedule_text
+                if (not matched.enabled or matched.block_reason is not None)
+                else ("Đang chạy trên máy trẻ" if next_running else "Đã cài trên máy trẻ")
+            )
+            new_exes_json = json.dumps(exes, ensure_ascii=False)
+            new_hashes_json = json.dumps(hashes, ensure_ascii=False)
+            new_paths_json = json.dumps(paths, ensure_ascii=False)
+            if (
+                matched.name != next_name
+                or matched.category != next_cat
+                or matched.icon_type != next_icon
+                or matched.verification != next_verif
+                or matched.executables_json != new_exes_json
+                or getattr(matched, "sha256_hashes_json", "[]") != new_hashes_json
+                or getattr(matched, "executable_paths_json", "[]") != new_paths_json
+                or getattr(matched, "source", "seed") != next_source
+                or bool(getattr(matched, "running_now", False)) != next_running
+                or matched.schedule_text != next_sched
+            ):
+                matched.name = next_name
+                matched.category = next_cat
+                matched.icon_type = next_icon
+                matched.verification = next_verif
+                matched.executables_json = new_exes_json
+                matched.sha256_hashes_json = new_hashes_json
+                matched.executable_paths_json = new_paths_json
+                matched.source = next_source
+                matched.running_now = next_running
+                matched.schedule_text = next_sched
+                changed = True
+        else:
+            if len(existing_rows) + len(matched_ids) >= max_apps:
+                continue
+            app_id = item.appId.strip() or f"app-{exe_name}"
+            if app_id in matched_ids or app_id in by_id:
+                continue
+            matched_ids.add(app_id)
+            next_running = bool(item.running)
+            new_row = DeviceAppRule(
+                device_id=device.id,
+                app_id=app_id[:64],
+                name=(item.name or exe_name)[:120],
+                verification=_build_verification(exe_path, exe_name, sha)[:240],
+                category=(item.category or "Giải trí")[:40],
+                schedule_text=(
+                    "Đang chạy trên máy trẻ" if next_running else "Đã cài trên máy trẻ"
+                ),
+                enabled=True,
+                icon_type=(item.iconType or "math")[:24],
+                executables_json=json.dumps([exe_name], ensure_ascii=False),
+                sha256_hashes_json=json.dumps([sha] if sha else [], ensure_ascii=False),
+                executable_paths_json=json.dumps(
+                    [exe_path] if exe_path else [], ensure_ascii=False
+                ),
+                source="os_discovery",
+                running_now=next_running,
+            )
+            db.add(new_row)
+            changed = True
+
+    for row in existing_rows:
+        if row.app_id in matched_ids:
+            continue
+        if _is_untouched_seed(row):
+            db.delete(row)
+            changed = True
+        elif bool(getattr(row, "running_now", False)):
+            row.running_now = False
+            if row.enabled and row.block_reason is None:
+                row.schedule_text = "Đã cài trên máy trẻ"
+            changed = True
+
+    if changed:
+        db.flush()
+        db.expire(device, ["apps"])
+    return changed
 
 
 def serialize_web_categories(device: Device) -> list[WebCategoryRuleSchema]:
@@ -764,7 +969,7 @@ def get_latest_remote_notice(
         .filter(
             RemoteCommandModel.device_id == device_id,
             RemoteCommandModel.cmd_type.in_(
-                ["break_15", "pause_today", "lock_now", "unlock"]
+                ["break_15", "pause_today", "lock_now", "unlock", "add_minutes_15"]
             ),
         )
         .order_by(RemoteCommandModel.created_at.desc())
@@ -1080,13 +1285,27 @@ def apply_remote_command_to_device(
         device.policy_version += 1
     elif cmd_type == "unlock":
         device.locked_by_parent = False
-        if getattr(device, "quota_locked", False):
+        if getattr(device, "quota_locked", False) or int(getattr(device, "grace_remaining_seconds", 0) or 0) > 0:
             device.quota_locked = False
+            device.grace_remaining_seconds = 0
+            device.active_warning_level = None
             device.limit_paused_today = True
         device.policy_version += 1
     elif cmd_type == "add_minutes_15":
-        device.bonus_minutes += 15
+        _, _, _, today_base = resolve_effective_limits(device)
+        prev_limit = today_base + max(0, int(device.bonus_minutes))
+        used_mins = int(device.used_minutes_today or 0)
+        # If limit was paused after quota unlock, resume timed countdown with +15m
+        if device.limit_paused_today:
+            device.limit_paused_today = False
+        delta = 15
+        if used_mins > prev_limit:
+            delta = (used_mins - prev_limit) + 15
+        device.bonus_minutes += delta
         device.entertainment_remaining += 15
+        device.grace_remaining_seconds = 0
+        device.active_warning_level = None
+        device.quota_locked = False
         reevaluate_device_quota_lock(device)
         device.policy_version += 1
     elif cmd_type == "break_15":

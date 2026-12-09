@@ -184,6 +184,17 @@ DEFAULT_APPS_TEMPLATE = [
         "executables": ["chat.exe", "discord.exe"],
         "sha256_hashes": [],
     },
+    {
+        "app_id": "app-notepad",
+        "name": "Notepad / Ghi chú",
+        "verification": "C:\\Windows\\System32\\notepad.exe · SHA-256 tự động",
+        "category": "Học tập",
+        "schedule_text": "Mở · Test chặn & chống đổi tên .exe",
+        "enabled": True,
+        "icon_type": "math",
+        "executables": ["notepad.exe"],
+        "sha256_hashes": [],
+    },
 ]
 
 DEFAULT_WEB_CATEGORIES_TEMPLATE = [
@@ -241,6 +252,9 @@ def seed_device_defaults(db: Session, device: Device) -> None:
                     icon_type=item["icon_type"],
                     executables_json=json.dumps(item["executables"]),
                     sha256_hashes_json=json.dumps(item.get("sha256_hashes", [])),
+                    executable_paths_json="[]",
+                    source="seed",
+                    running_now=False,
                 )
             )
     if not device.web_categories:

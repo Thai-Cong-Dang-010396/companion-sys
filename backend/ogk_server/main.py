@@ -85,6 +85,7 @@ from ogk_server.services import (
     serialize_apps,
     serialize_audit_logs,
     serialize_web_categories,
+    sync_discovered_apps_for_device,
     wipe_child_and_devices_data,
 )
 from ogk_server.ws_hub import WebSocketHub
@@ -1385,6 +1386,8 @@ def create_server_app(
             "blockDurationLabel": rule.block_duration_label,
         }
         rule.enabled = body.enabled
+        if getattr(rule, "source", "seed") == "seed":
+            rule.source = "parent_custom"
         if body.executableNames is not None:
             cleaned_exes = [
                 e.strip().lower() for e in body.executableNames if e and e.strip()
@@ -1454,6 +1457,35 @@ def create_server_app(
             {"policyVersion": device.policy_version},
         )
         return apps_payload
+
+    @app.post(
+        "/api/v1/devices/{device_id}/apps/rescan",
+        response_model=list[AppRuleSchema],
+    )
+    async def request_device_apps_rescan(
+        device_id: str,
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> list[AppRuleSchema]:
+        device = get_owned_device_or_404(db, device_id, parent)
+        sent_label = utc_now().astimezone().strftime("%H:%M")
+        cmd = RemoteCommandModel(
+            id=f"cmd-{uuid.uuid4().hex[:10]}",
+            device_id=device.id,
+            cmd_type="rescan_apps",
+            title="Quét lại ứng dụng trên máy trẻ",
+            message="Phụ huynh yêu cầu cập nhật danh sách ứng dụng thực tế trên máy.",
+            sent_at=sent_label,
+            status="pending",
+        )
+        db.add(cmd)
+        db.commit()
+        await ws_hub.broadcast_to_agent(
+            device.id,
+            "apps:rescan",
+            {"deviceId": device.id, "commandId": cmd.id},
+        )
+        return serialize_apps(device)
 
     @app.patch(
         "/api/v1/devices/{device_id}/web-categories/{category_id}",
@@ -1831,7 +1863,8 @@ def create_server_app(
 
         notice_type = (
             cmd.cmd_type
-            if cmd.cmd_type in ("break_15", "pause_today", "lock_now", "unlock")
+            if cmd.cmd_type
+            in ("break_15", "pause_today", "lock_now", "unlock", "add_minutes_15")
             else "break_15"
         )
         notice_payload = RemoteCommandNoticeSchema(
@@ -1849,6 +1882,13 @@ def create_server_app(
             "title": cmd.title,
             "message": cmd.message,
             "sentAt": cmd.sent_at,
+            "payload": {
+                "policyVersion": device.policy_version,
+                "bonusMinutes": device.bonus_minutes,
+                "lockedByParent": bool(device.locked_by_parent),
+                "limitPausedToday": bool(device.limit_paused_today),
+                "quotaLocked": bool(getattr(device, "quota_locked", False)),
+            },
             "policyVersion": device.policy_version,
         }
         delivered, ack_data = await ws_hub.push_command_to_agent(
@@ -2475,13 +2515,14 @@ def create_server_app(
             device.used_minutes_today = max(
                 device.used_minutes_today, body.usedMinutesToday
             )
+        if body.policyVersion == device.policy_version:
             device.quota_locked = bool(body.quotaLocked)
             reevaluate_device_quota_lock(device)
+            device.grace_remaining_seconds = max(0, int(body.graceRemainingSeconds or 0))
+            device.active_warning_level = body.activeWarningLevel
         device.entertainment_remaining = body.entertainmentRemaining
         device.grace_expired = body.graceExpired
         device.schedule_locked = bool(body.scheduleLocked)
-        device.grace_remaining_seconds = max(0, int(body.graceRemainingSeconds or 0))
-        device.active_warning_level = body.activeWarningLevel
         device.is_idle_paused = bool(body.isIdlePaused)
         device.idle_seconds = max(0, int(body.idleSeconds or 0))
         device.active_category = body.activeCategory
@@ -2510,13 +2551,21 @@ def create_server_app(
                 title=c.title,
                 message=c.message,
                 sentAt=c.sent_at,
-                payload={"policyVersion": device.policy_version},
+                payload={
+                    "policyVersion": device.policy_version,
+                    "bonusMinutes": device.bonus_minutes,
+                    "lockedByParent": bool(device.locked_by_parent),
+                    "limitPausedToday": bool(device.limit_paused_today),
+                    "quotaLocked": bool(getattr(device, "quota_locked", False)),
+                },
             )
             for c in pending_rows
         ]
         for row in pending_rows:
             if row.status == "pending":
                 row.status = "dispatched"
+
+        apps_changed = sync_discovered_apps_for_device(db, device, body.discoveredApps)
 
         db.commit()
 
@@ -2529,6 +2578,13 @@ def create_server_app(
                 "lastSeenAt": "Vừa xong",
             },
         )
+        if apps_changed:
+            apps_payload = serialize_apps(device)
+            await ws_hub.broadcast_to_parents(
+                device.id,
+                "rule:updated",
+                {"apps": [a.model_dump() for a in apps_payload]},
+            )
         if (
             prev_quota_locked != bool(device.quota_locked)
             or prev_schedule_locked != bool(device.schedule_locked)

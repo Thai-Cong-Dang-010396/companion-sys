@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import logging
+import shutil
+import signal
+import subprocess
 import sys
 import threading
 
@@ -11,7 +15,10 @@ from ogk_agent.config import AgentSettings, get_agent_settings
 from ogk_agent.dns_proxy import LocalDnsProxyServer
 from ogk_agent.local_api import create_agent_local_app
 from ogk_agent.local_store import AgentLocalStore, new_idempotency_key
-from ogk_agent.process_monitor import scan_and_enforce_processes  # noqa: F401
+from ogk_agent.process_monitor import (
+    discover_installed_and_running_apps,
+    scan_and_enforce_processes,  # noqa: F401
+)
 from ogk_agent.sync_worker import AgentSyncWorker, build_dns_policy_from_store
 from ogk_agent.system_enforcer import SystemDnsAndDohEnforcer
 from ogk_shared.activity_events import extract_second_level_domain
@@ -26,6 +33,67 @@ logger = logging.getLogger("ogk_agent.service")
 FORBIDDEN_STEALTH_FLAGS = frozenset(
     {"--stealth", "--hidden", "--silent-hide", "--no-indicator", "--hide-tray"}
 )
+
+_RESTORE_LOCK = threading.Lock()
+
+
+def _safe_restore_system_dns(
+    enforcer: SystemDnsAndDohEnforcer,
+    *,
+    settings: AgentSettings,
+    dns_proxy: LocalDnsProxyServer | None = None,
+    reason: str = "shutdown",
+) -> dict | None:
+    """
+    Idempotently restores original OS DNS settings and removes Browser DoH policies
+    whenever OS DNS enforcement ran OR a DNS backup file remains on disk.
+    """
+    with _RESTORE_LOCK:
+        sys_status = (
+            dns_proxy.system_enforcement_status if dns_proxy is not None else {}
+        )
+        should_restore = bool(
+            settings.system_dns_enforce
+            or enforcer.has_backup()
+            or sys_status.get("systemDnsEnforced")
+            or sys_status.get("dohBrowserPolicyEnforced")
+        )
+        if not should_restore:
+            return None
+        try:
+            res = enforcer.restore()
+            if dns_proxy is not None:
+                dns_proxy.system_enforcement_status = {
+                    **res,
+                    "processKillEnabled": bool(settings.enforce_process_kill),
+                    "nativeBlockPopupEnabled": bool(settings.native_block_popup),
+                    "blockDohEndpoints": bool(settings.block_doh_endpoints),
+                }
+            logger.info("Restored original OS DNS & browser DoH policies (%s).", reason)
+            return res
+        except Exception as exc:
+            logger.warning("Failed to restore OS DNS (%s): %s", reason, exc)
+            return None
+
+
+def _apply_system_enforcement(
+    enforcer: SystemDnsAndDohEnforcer,
+    dns_proxy: LocalDnsProxyServer,
+    settings: AgentSettings,
+) -> dict:
+    sys_status = enforcer.apply(
+        dns_port=dns_proxy.bound_port or settings.dns_port,
+        dns_proxy_running=dns_proxy.running,
+        ipv6_proxy_listening=dns_proxy.ipv6_listening,
+    )
+    merged = {
+        **sys_status,
+        "processKillEnabled": bool(settings.enforce_process_kill),
+        "nativeBlockPopupEnabled": bool(settings.native_block_popup),
+        "blockDohEndpoints": bool(settings.block_doh_endpoints),
+    }
+    dns_proxy.system_enforcement_status = merged
+    return merged
 
 
 def enforce_anti_stealth_and_privileges(
@@ -106,6 +174,12 @@ async def _run_agent_runtime() -> None:
         settings.resolved_db_path,
         encryption_key=settings.resolved_local_encryption_key(),
     )
+    try:
+        discovered = discover_installed_and_running_apps()
+        if discovered:
+            store.merge_discovered_apps(discovered)
+    except Exception:
+        logger.debug("Initial OS app discovery skipped/failed", exc_info=True)
     dns_proxy = _create_dns_proxy(store, settings)
     worker = AgentSyncWorker(store, settings, dns_proxy=dns_proxy)
     app = create_agent_local_app(
@@ -113,15 +187,21 @@ async def _run_agent_runtime() -> None:
     )
 
     enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
+    atexit.register(
+        _safe_restore_system_dns,
+        enforcer,
+        settings=settings,
+        dns_proxy=dns_proxy,
+        reason="atexit",
+    )
+
     if settings.dns_enabled:
         await dns_proxy.start()
         if settings.system_dns_enforce:
-            sys_status = enforcer.apply(
-                dns_port=dns_proxy.bound_port or settings.dns_port,
-                dns_proxy_running=dns_proxy.running,
-            )
+            _apply_system_enforcement(enforcer, dns_proxy, settings)
+        else:
             dns_proxy.system_enforcement_status = {
-                **sys_status,
+                **enforcer.get_status(),
                 "processKillEnabled": bool(settings.enforce_process_kill),
                 "nativeBlockPopupEnabled": bool(settings.native_block_popup),
                 "blockDohEndpoints": bool(settings.block_doh_endpoints),
@@ -134,6 +214,21 @@ async def _run_agent_runtime() -> None:
         log_level="info",
     )
     server = uvicorn.Server(uvicorn_config)
+
+    def _on_signal(_signum, _frame) -> None:
+        worker.stop()
+        server.should_exit = True
+        _safe_restore_system_dns(
+            enforcer, settings=settings, dns_proxy=dns_proxy, reason="signal"
+        )
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except Exception:
+                pass
 
     async def _serve_http() -> None:
         try:
@@ -148,8 +243,9 @@ async def _run_agent_runtime() -> None:
         )
     finally:
         worker.stop()
-        if dns_proxy.system_enforcement_status.get("systemDnsEnforced"):
-            enforcer.restore()
+        _safe_restore_system_dns(
+            enforcer, settings=settings, dns_proxy=dns_proxy, reason="runtime_finally"
+        )
         await dns_proxy.stop()
         store.close()
 
@@ -164,6 +260,64 @@ def run_foreground() -> None:
         asyncio.run(_run_agent_runtime())
     except KeyboardInterrupt:
         pass
+
+
+def run_restore_dns_cli() -> dict:
+    settings = get_agent_settings()
+    enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
+    return enforcer.restore()
+
+
+def run_uninstall_cli(*, remove_data: bool = False) -> dict:
+    """Stops & removes OGKAgentService (Windows) and cleanly restores OS DNS + DoH policies."""
+    settings = get_agent_settings()
+    service_stopped = False
+    service_removed = False
+    if sys.platform == "win32":
+        for subcmd in ("stop", "remove"):
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "ogk_agent.windows_service", subcmd],
+                    capture_output=True,
+                    timeout=15.0,
+                )
+            except Exception:
+                pass
+        try:
+            subprocess.run(
+                ["sc.exe", "stop", "OGKAgentService"],
+                capture_output=True,
+                timeout=10.0,
+            )
+            service_stopped = True
+        except Exception:
+            pass
+        try:
+            subprocess.run(
+                ["sc.exe", "delete", "OGKAgentService"],
+                capture_output=True,
+                timeout=10.0,
+            )
+            service_removed = True
+        except Exception:
+            pass
+
+    enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
+    restore_res = enforcer.restore()
+
+    data_removed = False
+    if remove_data:
+        data_dir = settings.resolved_db_path.parent
+        if data_dir.exists():
+            shutil.rmtree(data_dir, ignore_errors=True)
+            data_removed = True
+
+    return {
+        "serviceStopped": service_stopped,
+        "serviceRemoved": service_removed,
+        "dnsRestore": restore_res,
+        "dataRemoved": data_removed,
+    }
 
 
 if sys.platform == "win32":
@@ -186,6 +340,8 @@ if sys.platform == "win32":
             self._loop: asyncio.AbstractEventLoop | None = None
             self._worker: AgentSyncWorker | None = None
             self._dns_proxy: LocalDnsProxyServer | None = None
+            self._enforcer: SystemDnsAndDohEnforcer | None = None
+            self._settings: AgentSettings | None = None
             self._uvicorn_server: uvicorn.Server | None = None
 
         def SvcStop(self) -> None:
@@ -194,6 +350,13 @@ if sys.platform == "win32":
                 self._worker.stop()
             if self._uvicorn_server:
                 self._uvicorn_server.should_exit = True
+            if self._enforcer and self._settings:
+                _safe_restore_system_dns(
+                    self._enforcer,
+                    settings=self._settings,
+                    dns_proxy=self._dns_proxy,
+                    reason="service_stop",
+                )
             win32event.SetEvent(self.hWaitStop)
 
         def SvcDoRun(self) -> None:
@@ -206,12 +369,20 @@ if sys.platform == "win32":
 
         def _run_service_loop(self) -> None:
             settings = get_agent_settings()
+            self._settings = settings
             enforce_anti_stealth_and_privileges(settings)
             store = AgentLocalStore(
                 settings.resolved_db_path,
                 encryption_key=settings.resolved_local_encryption_key(),
             )
+            try:
+                discovered = discover_installed_and_running_apps()
+                if discovered:
+                    store.merge_discovered_apps(discovered)
+            except Exception:
+                logger.debug("Initial Windows service OS app discovery failed", exc_info=True)
             self._dns_proxy = _create_dns_proxy(store, settings)
+            self._enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
             self._worker = AgentSyncWorker(store, settings, dns_proxy=self._dns_proxy)
             app = create_agent_local_app(
                 settings=settings,
@@ -238,20 +409,13 @@ if sys.platform == "win32":
 
             async def _service_main() -> None:
                 assert self._worker is not None
-                enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
+                assert self._enforcer is not None
                 if settings.dns_enabled and self._dns_proxy is not None:
                     await self._dns_proxy.start()
                     if settings.system_dns_enforce:
-                        sys_status = enforcer.apply(
-                            dns_port=self._dns_proxy.bound_port or settings.dns_port,
-                            dns_proxy_running=self._dns_proxy.running,
+                        _apply_system_enforcement(
+                            self._enforcer, self._dns_proxy, settings
                         )
-                        self._dns_proxy.system_enforcement_status = {
-                            **sys_status,
-                            "processKillEnabled": bool(settings.enforce_process_kill),
-                            "nativeBlockPopupEnabled": bool(settings.native_block_popup),
-                            "blockDohEndpoints": bool(settings.block_doh_endpoints),
-                        }
                 try:
                     await asyncio.gather(
                         _serve_service_http(),
@@ -259,11 +423,12 @@ if sys.platform == "win32":
                     )
                 finally:
                     self._worker.stop()
-                    if (
-                        self._dns_proxy is not None
-                        and self._dns_proxy.system_enforcement_status.get("systemDnsEnforced")
-                    ):
-                        enforcer.restore()
+                    _safe_restore_system_dns(
+                        self._enforcer,
+                        settings=settings,
+                        dns_proxy=self._dns_proxy,
+                        reason="service_finally",
+                    )
                     if self._dns_proxy is not None:
                         await self._dns_proxy.stop()
 
@@ -284,8 +449,18 @@ if sys.platform == "win32":
 
 
 def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] == "run-local":
+    cmd = sys.argv[1].strip().lower() if len(sys.argv) > 1 else ""
+    if cmd == "run-local":
         run_foreground()
+        return
+    if cmd == "restore-dns":
+        res = run_restore_dns_cli()
+        print("Restored OS DNS & Browser DoH:", res)
+        return
+    if cmd == "uninstall":
+        remove_data = "--remove-data" in [a.strip().lower() for a in sys.argv[2:]]
+        res = run_uninstall_cli(remove_data=remove_data)
+        print("Uninstalled OGK-Agent:", res)
         return
 
     if sys.platform == "win32":

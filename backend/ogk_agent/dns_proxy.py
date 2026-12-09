@@ -273,6 +273,8 @@ class DnsPolicyConfig:
     safe_search_enabled: bool = True
     block_doh: bool = True
     game_budget_locked: bool = False
+    device_locked: bool = False
+    device_lock_reason: str = ""
     category_policies: dict[str, str] = field(default_factory=dict)
     custom_blocked_domains: set[str] = field(default_factory=set)
     custom_allowed_domains: set[str] = field(default_factory=set)
@@ -302,6 +304,7 @@ class LocalDnsProxyServer:
         port: int = 53,
         upstream_host: str = "8.8.8.8",
         upstream_port: int = 53,
+        enable_ipv6_loopback: bool = True,
         policy_provider: PolicyProvider | None = None,
         upstream_resolver: UpstreamResolver | None = None,
         on_blocked_domain: Callable[[dict[str, Any]], None] | None = None,
@@ -311,6 +314,7 @@ class LocalDnsProxyServer:
         self.port = int(port)
         self.upstream_host = upstream_host
         self.upstream_port = int(upstream_port)
+        self.enable_ipv6_loopback = bool(enable_ipv6_loopback)
         self._policy_provider = policy_provider or (lambda: DnsPolicyConfig())
         self._upstream_resolver = upstream_resolver
         self._on_blocked_domain = on_blocked_domain
@@ -318,8 +322,11 @@ class LocalDnsProxyServer:
 
         self._udp_transport: asyncio.DatagramTransport | None = None
         self._tcp_server: asyncio.AbstractServer | None = None
+        self._udp6_transport: asyncio.DatagramTransport | None = None
+        self._tcp6_server: asyncio.AbstractServer | None = None
         self.bound_port: int | None = None
         self.running: bool = False
+        self.ipv6_listening: bool = False
         self.bind_error: str | None = None
 
         self.total_queries: int = 0
@@ -333,6 +340,7 @@ class LocalDnsProxyServer:
     def get_stats(self) -> dict[str, Any]:
         return {
             "running": self.running,
+            "ipv6Listening": self.ipv6_listening,
             "host": self.host,
             "port": self.bound_port if self.bound_port is not None else self.port,
             "configuredPort": self.port,
@@ -375,6 +383,22 @@ class LocalDnsProxyServer:
                 ),
             }
 
+        if norm in ("localhost", "localhost.localdomain"):
+            return {
+                "domain": norm,
+                "action": "allow",
+                "rcode": "NOERROR",
+                "categoryId": "system",
+                "categoryName": "Kết nối cục bộ",
+                "matchedRuleDomain": norm,
+                "subdomainInherited": False,
+                "protectedException": True,
+                "safeSearchApplied": False,
+                "safeSearchTarget": None,
+                "safeSearchIp": None,
+                "reason": "Miền loopback cục bộ (localhost) luôn được giữ mở để giao tiếp với OGK-Agent.",
+            }
+
         classification = classify_domain(
             norm,
             category_policies=cfg.category_policies,
@@ -382,6 +406,31 @@ class LocalDnsProxyServer:
             custom_allowed_domains=cfg.custom_allowed_domains,
             age_tier=cfg.age_tier,
         )
+
+        # Strict device lockdown: block ALL domains except localhost and protected safety/edu exceptions
+        if (
+            cfg.device_locked
+            and norm not in ("localhost", "localhost.localdomain")
+            and not classification["protectedException"]
+        ):
+            lock_reason = cfg.device_lock_reason.strip() or "Thiết bị đang ở trạng thái Khóa"
+            return {
+                "domain": norm,
+                "action": "block",
+                "rcode": "NOERROR (0.0.0.0)" if cfg.block_mode == "sinkhole" else "NXDOMAIN",
+                "categoryId": "device_lock",
+                "categoryName": "Đang khóa thiết bị",
+                "matchedRuleDomain": norm,
+                "subdomainInherited": False,
+                "protectedException": False,
+                "safeSearchApplied": False,
+                "safeSearchTarget": None,
+                "safeSearchIp": None,
+                "reason": (
+                    f"{lock_reason}: chặn toàn bộ truy cập web qua 127.0.0.1:53, "
+                    "chỉ cho phép ngoại lệ an toàn (*.edu.vn, moet.gov.vn, tongdai111.vn, 111–115)."
+                ),
+            }
 
         # Respect Game category budget lock even if games policy was 'limit'/'allow'
         if (
@@ -784,13 +833,39 @@ class LocalDnsProxyServer:
             )
             self.running = True
             self.bind_error = None
+
+            # Best-effort IPv6 loopback (::1) listener on the same port so dual-stack Windows/Linux
+            # clients configured with ::1 DNS also resolve directly through this local filter proxy.
+            if self.enable_ipv6_loopback and self.host == "127.0.0.1" and self.bound_port:
+                try:
+                    udp6_transport, _ = await loop.create_datagram_endpoint(
+                        _DnsUdpProtocol,
+                        local_addr=("::1", self.bound_port),
+                        family=socket.AF_INET6,
+                    )
+                    self._udp6_transport = udp6_transport  # type: ignore[assignment]
+                    self._tcp6_server = await asyncio.start_server(
+                        self._handle_tcp_client,
+                        host="::1",
+                        port=self.bound_port,
+                        family=socket.AF_INET6,
+                    )
+                    self.ipv6_listening = True
+                except OSError:
+                    self.ipv6_listening = False
+                    if self._udp6_transport is not None:
+                        self._udp6_transport.close()
+                        self._udp6_transport = None
+
             logger.info(
-                "Local DNS proxy listening on %s:%s (UDP + TCP)",
+                "Local DNS proxy listening on %s:%s (UDP + TCP%s)",
                 self.host,
                 self.bound_port,
+                " + ::1 IPv6" if self.ipv6_listening else "",
             )
         except OSError as exc:
             self.running = False
+            self.ipv6_listening = False
             self.bind_error = str(exc)
             if self._udp_transport is not None:
                 self._udp_transport.close()
@@ -827,11 +902,19 @@ class LocalDnsProxyServer:
 
     async def stop(self) -> None:
         self.running = False
+        self.ipv6_listening = False
         if self._udp_transport is not None:
             self._udp_transport.close()
             self._udp_transport = None
+        if self._udp6_transport is not None:
+            self._udp6_transport.close()
+            self._udp6_transport = None
         if self._tcp_server is not None:
             self._tcp_server.close()
             await self._tcp_server.wait_closed()
             self._tcp_server = None
+        if self._tcp6_server is not None:
+            self._tcp6_server.close()
+            await self._tcp6_server.wait_closed()
+            self._tcp6_server = None
         self.bound_port = None

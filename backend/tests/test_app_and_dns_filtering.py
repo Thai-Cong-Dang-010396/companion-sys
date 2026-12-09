@@ -35,7 +35,14 @@ from ogk_agent.dns_proxy import (  # noqa: E402
     parse_dns_response_summary,
     validate_loopback_dns_host,
 )
-from ogk_agent.system_enforcer import SystemDnsAndDohEnforcer  # noqa: E402
+from ogk_agent.system_enforcer import (  # noqa: E402
+    SystemDnsAndDohEnforcer,
+    build_windows_apply_dns_script,
+    build_windows_clear_doh_script,
+    build_windows_disable_doh_script,
+    build_windows_restore_dns_commands,
+    sanitize_dns_servers,
+)
 from ogk_shared.binary_hash import (  # noqa: E402
     compute_file_sha256,
     is_protected_process,
@@ -494,6 +501,429 @@ class TestLocalDnsProxyWireProtocol(unittest.IsolatedAsyncioTestCase):
         finally:
             await proxy.stop()
             self.assertFalse(proxy.running)
+
+
+class TestSystemDnsAndDohEnforcer(unittest.TestCase):
+    def test_sanitize_and_windows_scripts_cover_ipv4_ipv6_and_doh_browsers(self) -> None:
+        cleaned = sanitize_dns_servers(
+            ["127.0.0.1", "8.8.8.8", "::1", "2001:4860:4860::8888", "8.8.8.8", "bad-ip"]
+        )
+        self.assertEqual(cleaned, ["8.8.8.8", "2001:4860:4860::8888"])
+
+        apply_ps = build_windows_apply_dns_script(ipv6_proxy_listening=True)
+        self.assertIn("AddressFamily IPv4", apply_ps)
+        self.assertIn("AddressFamily IPv6", apply_ps)
+        self.assertIn("@('127.0.0.1', '::1')", apply_ps)
+        self.assertIn("ipconfig /flushdns", apply_ps)
+
+        cmds = build_windows_restore_dns_commands(
+            [
+                {
+                    "ifIndex": 12,
+                    "name": "Wi-Fi",
+                    "ipv4Servers": ["1.1.1.1", "127.0.0.1"],
+                    "ipv6Servers": ["2606:4700:4700::1111", "::1"],
+                },
+                {
+                    "ifIndex": 15,
+                    "name": "Ethernet",
+                    "ipv4Servers": [],
+                    "ipv6Servers": [],
+                },
+            ]
+        )
+        self.assertEqual(
+            cmds,
+            [
+                "Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses",
+                "Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses @('1.1.1.1','2606:4700:4700::1111')",
+                "Set-DnsClientServerAddress -InterfaceIndex 15 -ResetServerAddresses",
+            ],
+        )
+
+        doh_ps = build_windows_disable_doh_script()
+        clear_ps = build_windows_clear_doh_script()
+        for marker in (
+            "Google\\Chrome",
+            "Microsoft\\Edge",
+            "BraveSoftware\\Brave-Browser",
+            "Policies\\Chromium",
+            "BuiltInDnsClientEnabled",
+            "DnsOverHttpsMode",
+            "Firefox\\DNSOverHTTPS",
+        ):
+            self.assertIn(marker, doh_ps)
+            self.assertIn(marker, clear_ps)
+
+    def test_windows_apply_preserves_original_backup_and_restore_cleans_up(self) -> None:
+        import json
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            enforcer = SystemDnsAndDohEnforcer(data_dir)
+            ps_calls: list[str] = []
+
+            def _fake_ps(script: str, timeout: float = 12.0):
+                ps_calls.append(script)
+                if "ConvertTo-Json" in script:
+                    # First apply sees ISP DNS; second apply simulates loopback already set
+                    if len(ps_calls) <= 2:
+                        payload = {
+                            "backup": [
+                                {
+                                    "ifIndex": 7,
+                                    "name": "Wi-Fi",
+                                    "servers": ["192.168.1.1"],
+                                    "ipv4Servers": ["192.168.1.1"],
+                                    "ipv6Servers": ["fe80::1"],
+                                }
+                            ],
+                            "updated": ["Wi-Fi"],
+                        }
+                    else:
+                        payload = {
+                            "backup": [
+                                {
+                                    "ifIndex": 7,
+                                    "name": "Wi-Fi",
+                                    "servers": ["127.0.0.1"],
+                                    "ipv4Servers": ["127.0.0.1"],
+                                    "ipv6Servers": ["::1"],
+                                }
+                            ],
+                            "updated": ["Wi-Fi"],
+                        }
+                    return 0, json.dumps(payload), ""
+                return 0, "", ""
+
+            with (
+                patch("ogk_agent.system_enforcer.sys.platform", "win32"),
+                patch("ogk_agent.system_enforcer.is_process_elevated", return_value=True),
+                patch("ogk_agent.system_enforcer._run_powershell", side_effect=_fake_ps),
+            ):
+                res1 = enforcer.apply(
+                    dns_port=53, dns_proxy_running=True, ipv6_proxy_listening=True
+                )
+                self.assertTrue(res1["systemDnsEnforced"])
+                self.assertTrue(res1["dohBrowserPolicyEnforced"])
+                self.assertTrue(res1["ipv6DnsHandled"])
+                self.assertTrue(res1["backupPresent"])
+                self.assertEqual(res1["adaptersUpdated"], ["Wi-Fi"])
+
+                backup_file = data_dir / "system_dns_backup.json"
+                self.assertTrue(backup_file.exists())
+
+                # Second apply must NEVER overwrite original backup with loopback addresses
+                enforcer.apply(
+                    dns_port=53, dns_proxy_running=True, ipv6_proxy_listening=True
+                )
+                saved = json.loads(backup_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved[0]["ipv4Servers"], ["192.168.1.1"])
+                self.assertEqual(saved[0]["ipv6Servers"], ["fe80::1"])
+
+                # Restore must apply original IPv4 + IPv6 servers, clear DoH policies, and remove backup
+                res_restore = enforcer.restore()
+                self.assertFalse(res_restore["systemDnsEnforced"])
+                self.assertFalse(res_restore["dohBrowserPolicyEnforced"])
+                self.assertFalse(res_restore["backupPresent"])
+                self.assertFalse(backup_file.exists())
+                joined = "\n".join(ps_calls)
+                self.assertIn("@('192.168.1.1','fe80::1')", joined)
+                self.assertIn("Remove-ItemProperty", joined)
+
+
+try:
+    import pydantic as _pydantic  # noqa: F401
+
+    HAS_PYDANTIC = True
+except ImportError:
+    HAS_PYDANTIC = False
+
+
+@unittest.skipUnless(HAS_PYDANTIC, "pydantic not installed in minimal test env")
+class TestHydratedSha256RenameDetection(unittest.TestCase):
+    def test_hydrate_computes_real_sha256_and_kills_renamed_process(self) -> None:
+        from ogk_agent.process_monitor import scan_and_enforce_processes
+        from ogk_shared.schemas import AgeTierId, AppRuleSchema, PolicyBundleSchema, utc_iso
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            notepad_exe = tmp_dir / "notepad.exe"
+            renamed_game = tmp_dir / "game.exe"
+            payload = b"REAL-WIN-NOTEPAD-BINARY-BYTES" * 100
+            notepad_exe.write_bytes(payload)
+            shutil.copyfile(notepad_exe, renamed_game)
+
+            policy = PolicyBundleSchema(
+                deviceId="pc-test",
+                policyVersion=1,
+                childName="An",
+                childAge=10,
+                deviceName="PC-Test",
+                consentDate="01/01/2026",
+                ageTier=AgeTierId.AGE_9_11,
+                dailyLimitMinutes=120,
+                bonusMinutes=0,
+                entertainmentRemaining=30,
+                limitPausedToday=False,
+                lockedByParent=False,
+                safeSearchEnabled=True,
+                apps=[
+                    AppRuleSchema(
+                        id="app-notepad",
+                        name="Notepad / Ghi chú",
+                        verification="SHA-256 tự động",
+                        category="Học tập",
+                        scheduleText="Đang khóa kiểm thử",
+                        enabled=False,
+                        iconType="math",
+                        executableNames=["notepad.exe"],
+                        sha256Hashes=[],
+                    )
+                ],
+                webCategories=[],
+                updatedAt=utc_iso(),
+            )
+
+            fake_proc = _FakeProcess(9912, "game.exe", str(renamed_game))
+            report = scan_and_enforce_processes(
+                policy,
+                enforce_strict=True,
+                allow_kill=True,
+                extra_search_dirs=[tmp_dir],
+                process_iter_fn=lambda _attrs: [fake_proc],
+            )
+            self.assertEqual(report.blocked_detected, ["game.exe"])
+            self.assertEqual(report.terminated_pids, [9912])
+            self.assertTrue(fake_proc.terminated)
+            self.assertEqual(report.matched_events[0]["appId"], "app-notepad")
+            self.assertEqual(report.matched_events[0]["matchedBy"], "sha256")
+
+    def test_discover_real_installed_and_running_apps(self) -> None:
+        from ogk_agent.process_monitor import discover_installed_and_running_apps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chrome_bin = root / "chrome.exe"
+            chrome_bytes = b"REAL-CHROME-BINARY-SAMPLE-BYTES" * 16
+            chrome_bin.write_bytes(chrome_bytes)
+            chrome_bin.chmod(0o755)
+
+            game_bin = root / "minecraft.exe"
+            game_bytes = b"REAL-MINECRAFT-BINARY-SAMPLE" * 16
+            game_bin.write_bytes(game_bytes)
+            game_bin.chmod(0o755)
+
+            noisy_bin = root / "svchost.exe"
+            noisy_bin.write_bytes(b"NOISY-WINDOWS-DAEMON")
+            noisy_bin.chmod(0o755)
+
+            desktop_entry = root / "anki.desktop"
+            anki_bin = root / "anki"
+            anki_bin.write_bytes(b"REAL-ANKI-STUDY-APP" * 10)
+            anki_bin.chmod(0o755)
+            desktop_entry.write_text(
+                f"[Desktop Entry]\nName=Anki Flashcards\nExec={anki_bin} %f\nCategories=Education;\n",
+                encoding="utf-8",
+            )
+
+            running_game = _FakeProcess(5510, "minecraft.exe", str(game_bin))
+            running_daemon = _FakeProcess(100, "svchost.exe", str(noisy_bin))
+
+            items = discover_installed_and_running_apps(
+                extra_search_dirs=[root],
+                process_iter_fn=lambda _attrs: [running_game, running_daemon],
+            )
+            by_exe = {item["executableName"]: item for item in items}
+
+            self.assertNotIn("svchost.exe", by_exe)
+            self.assertIn("chrome.exe", by_exe)
+            self.assertEqual(
+                by_exe["chrome.exe"]["sha256"],
+                hashlib.sha256(chrome_bytes).hexdigest().lower(),
+            )
+            self.assertEqual(by_exe["chrome.exe"]["category"], "Trình duyệt")
+
+            self.assertIn("minecraft.exe", by_exe)
+            self.assertTrue(by_exe["minecraft.exe"]["running"])
+            self.assertEqual(by_exe["minecraft.exe"]["category"], "Game")
+            self.assertEqual(
+                by_exe["minecraft.exe"]["sha256"],
+                hashlib.sha256(game_bytes).hexdigest().lower(),
+            )
+
+            self.assertIn("anki", by_exe)
+            self.assertEqual(by_exe["anki"]["name"], "Anki Flashcards")
+            self.assertEqual(by_exe["anki"]["category"], "Học tập")
+
+
+class TestStrictDeviceLockdownCore(unittest.TestCase):
+    def test_match_rules_device_locked_blocks_enabled_and_unlisted_user_apps(self) -> None:
+        rules = [
+            {
+                "id": "app-study",
+                "name": "GeoGebra",
+                "category": "Học tập",
+                "enabled": True,
+                "executableNames": ["GeoGebra.exe"],
+                "sha256Hashes": [],
+            }
+        ]
+        # Enabled study app must be blocked when device_locked=True
+        study_match = match_executable_against_rules(
+            process_name="GeoGebra.exe",
+            executable_path="/usr/bin/GeoGebra.exe",
+            sha256_hex=None,
+            app_rules=rules,
+            device_locked=True,
+        )
+        self.assertIsNotNone(study_match)
+        assert study_match is not None
+        self.assertEqual(study_match.matched_by, "device_lock")
+
+        # Unlisted user app must also be blocked when device_locked=True
+        custom_match = match_executable_against_rules(
+            process_name="random_tool.exe",
+            executable_path="/tmp/random_tool.exe",
+            sha256_hex=None,
+            app_rules=rules,
+            device_locked=True,
+        )
+        self.assertIsNotNone(custom_match)
+        assert custom_match is not None
+        self.assertEqual(custom_match.matched_by, "device_lock")
+
+        # OS shell, emergency dialers, and OGK-Agent itself are ALWAYS exempt
+        for safe_proc in ("explorer.exe", "EmergencyDialer.exe", "ogk_agent.exe"):
+            self.assertIsNone(
+                match_executable_against_rules(
+                    process_name=safe_proc,
+                    executable_path=None,
+                    sha256_hex=None,
+                    app_rules=rules,
+                    device_locked=True,
+                ),
+                safe_proc,
+            )
+
+    def test_device_locked_dns_blocks_normal_domains_and_keeps_safety_exceptions(self) -> None:
+        server = LocalDnsProxyServer(
+            policy_provider=lambda: DnsPolicyConfig(
+                safe_search_enabled=True,
+                device_locked=True,
+                device_lock_reason="Máy đang khóa theo lệnh Phụ huynh.",
+            )
+        )
+
+        # Normal educational / news / search domains must be blocked during lockdown
+        for domain in ("vnexpress.net", "vi.wikipedia.org", "www.google.com", "youtube.com"):
+            decision = server.evaluate_domain(domain)
+            self.assertEqual(decision["action"], "block", domain)
+            self.assertEqual(decision["rcode"], "NXDOMAIN", domain)
+
+        # Protected safety helpline & *.edu.vn domains + localhost remain allowed
+        for safe_domain in ("hanoi.edu.vn", "moet.gov.vn", "tongdai111.vn", "localhost"):
+            decision = server.evaluate_domain(safe_domain)
+            self.assertEqual(decision["action"], "allow", safe_domain)
+            self.assertEqual(decision["rcode"], "NOERROR", safe_domain)
+
+
+@unittest.skipUnless(HAS_PYDANTIC, "pydantic not installed in minimal test env")
+class TestStrictDeviceLockdown(unittest.TestCase):
+    def test_device_locked_kills_all_user_apps_preserving_system_and_emergency(self) -> None:
+        from ogk_agent.process_monitor import scan_and_enforce_processes
+        from ogk_shared.schemas import AgeTierId, AppRuleSchema, PolicyBundleSchema, utc_iso
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            study_bin = root / "GeoGebra.exe"
+            study_bin.write_bytes(b"GEOGEBRA-STUDY-APP")
+            browser_bin = root / "chrome.exe"
+            browser_bin.write_bytes(b"CHROME-BROWSER-APP")
+            custom_bin = root / "random_tool.exe"
+            custom_bin.write_bytes(b"UNREGISTERED-USER-APP")
+            explorer_bin = root / "explorer.exe"
+            explorer_bin.write_bytes(b"WINDOWS-SHELL")
+            emergency_bin = root / "EmergencyDialer.exe"
+            emergency_bin.write_bytes(b"EMERGENCY-111")
+            agent_bin = root / "ogk_agent.exe"
+            agent_bin.write_bytes(b"OGK-AGENT-SELF")
+
+            policy = PolicyBundleSchema(
+                deviceId="pc-lock-test",
+                policyVersion=2,
+                childName="An",
+                childAge=10,
+                deviceName="PC-Lock",
+                consentDate="03/12/2026",
+                ageTier=AgeTierId.AGE_9_11,
+                dailyLimitMinutes=90,
+                bonusMinutes=0,
+                entertainmentRemaining=45,
+                limitPausedToday=False,
+                lockedByParent=True,
+                safeSearchEnabled=True,
+                apps=[
+                    AppRuleSchema(
+                        id="app-study",
+                        name="GeoGebra",
+                        verification="SHA-256",
+                        category="Học tập",
+                        scheduleText="Luôn cho phép",
+                        enabled=True,
+                        iconType="math",
+                        executableNames=["GeoGebra.exe"],
+                        sha256Hashes=[hashlib.sha256(b"GEOGEBRA-STUDY-APP").hexdigest()],
+                    ),
+                    AppRuleSchema(
+                        id="app-browser",
+                        name="Chrome",
+                        verification="SHA-256",
+                        category="Trình duyệt",
+                        scheduleText="Bình thường",
+                        enabled=True,
+                        iconType="browser",
+                        executableNames=["chrome.exe"],
+                        sha256Hashes=[hashlib.sha256(b"CHROME-BROWSER-APP").hexdigest()],
+                    ),
+                ],
+                webCategories=[],
+                updatedAt=utc_iso(),
+            )
+
+            p_study = _FakeProcess(2001, "GeoGebra.exe", str(study_bin))
+            p_browser = _FakeProcess(2002, "chrome.exe", str(browser_bin))
+            p_custom = _FakeProcess(2003, "random_tool.exe", str(custom_bin))
+            p_explorer = _FakeProcess(2004, "explorer.exe", str(explorer_bin))
+            p_emergency = _FakeProcess(2005, "EmergencyDialer.exe", str(emergency_bin))
+            p_agent = _FakeProcess(2006, "ogk_agent.exe", str(agent_bin))
+
+            report = scan_and_enforce_processes(
+                policy,
+                enforce_strict=True,
+                allow_kill=True,
+                device_locked=True,
+                process_iter_fn=lambda _attrs: [
+                    p_study,
+                    p_browser,
+                    p_custom,
+                    p_explorer,
+                    p_emergency,
+                    p_agent,
+                ],
+            )
+
+            self.assertTrue(p_study.terminated)
+            self.assertTrue(p_browser.terminated)
+            self.assertTrue(p_custom.terminated)
+            self.assertFalse(p_explorer.terminated)
+            self.assertFalse(p_emergency.terminated)
+            self.assertFalse(p_agent.terminated)
+            self.assertEqual(set(report.terminated_pids), {2001, 2002, 2003})
+            self.assertTrue(
+                all(evt["matchedBy"] == "device_lock" for evt in report.matched_events)
+            )
 
 
 if __name__ == "__main__":

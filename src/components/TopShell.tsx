@@ -28,7 +28,7 @@ export function TopShell({
   showFeatureMap,
 }: TopShellProps) {
   return (
-    <div className="space-y-3.5">
+    <div className="relative z-[45] space-y-3.5">
       {/* Expressive Deep Ocean-to-Teal Brand Header */}
       <header className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-[#102A43] via-[#0F4C5C] to-[#0D6E6E] text-white px-6 py-4.5 shadow-[0_8px_24px_-8px_rgba(15,76,92,0.35)]">
         {/* Subtle decorative geometric light mesh */}

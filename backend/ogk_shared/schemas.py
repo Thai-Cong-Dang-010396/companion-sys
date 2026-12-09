@@ -58,6 +58,7 @@ PendingAgentCommandType = Literal[
     "unlock",
     "add_minutes_15",
     "wipe_child_data",
+    "rescan_apps",
 ]
 UserRole = Literal["parent", "child-view", "admin"]
 ActivityEventType = Literal[
@@ -180,6 +181,24 @@ class AppRuleSchema(BaseModel):
     blockReason: str | None = None
     blockDurationLabel: str | None = None
     blockUntil: str | None = None
+    source: str = "seed"
+    runningNow: bool = False
+
+
+class DiscoveredAppSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    appId: str
+    name: str
+    executableName: str
+    executablePath: str | None = None
+    sha256: str | None = None
+    category: AppCategory = "Giải trí"
+    iconType: IconType = "math"
+    publisher: str = ""
+    version: str = ""
+    running: bool = False
+    source: str = "os_discovery"
 
 
 class BlockedProcessPopupSchema(BaseModel):
@@ -190,7 +209,7 @@ class BlockedProcessPopupSchema(BaseModel):
     appName: str
     processName: str
     executablePath: str | None = None
-    matchedBy: Literal["sha256", "process_name", "category_budget"]
+    matchedBy: Literal["sha256", "process_name", "category_budget", "device_lock"]
     matchedSha256: str | None = None
     pid: int | None = None
     reason: str
@@ -202,6 +221,7 @@ class BlockedProcessPopupSchema(BaseModel):
 
 class DnsProxyStatsSchema(BaseModel):
     running: bool = False
+    ipv6Listening: bool = False
     host: str = "127.0.0.1"
     port: int = 53
     configuredPort: int = 53
@@ -248,7 +268,7 @@ class RemoteCommandNoticeSchema(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str
-    type: Literal["break_15", "pause_today", "lock_now", "unlock"]
+    type: RemoteCommandType
     title: str
     message: str
     sentAt: str
@@ -458,6 +478,7 @@ class AgentStatusResponseSchema(BaseModel):
     unsyncedRequestCount: int = 0
     weekdayLimitMinutes: int = 120
     weekendLimitMinutes: int = 120
+    lockedByParent: bool = False
     quotaLocked: bool = False
     remainingSecondsToday: int = 0
     activePolicyBullets: list[str] = Field(default_factory=list)
@@ -807,6 +828,7 @@ class HeartbeatRequest(BaseModel):
     categoryUsageSeconds: dict[str, int] = Field(default_factory=dict)
     activeCategory: AppCategory | None = None
     activeProcesses: list[str] = Field(default_factory=list)
+    discoveredApps: list[DiscoveredAppSchema] = Field(default_factory=list)
     ts: str = Field(default_factory=utc_iso)
 
 

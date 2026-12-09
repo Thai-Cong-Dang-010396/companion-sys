@@ -284,7 +284,7 @@ export interface BlockedProcessPopup {
   appName: string;
   processName: string;
   executablePath?: string | null;
-  matchedBy: 'sha256' | 'process_name' | 'category_budget';
+  matchedBy: 'sha256' | 'process_name' | 'category_budget' | 'device_lock';
   matchedSha256?: string | null;
   pid?: number | null;
   reason: string;
@@ -309,6 +309,9 @@ export interface SystemEnforcementStatus {
   isElevated?: boolean;
   systemDnsEnforced?: boolean;
   dohBrowserPolicyEnforced?: boolean;
+  ipv6DnsHandled?: boolean;
+  ipv6DnsMode?: string | null;
+  backupPresent?: boolean;
   processKillEnabled?: boolean;
   nativeBlockPopupEnabled?: boolean;
   blockDohEndpoints?: boolean;
@@ -320,6 +323,7 @@ export interface SystemEnforcementStatus {
 
 export interface DnsProxyStats {
   running: boolean;
+  ipv6Listening?: boolean;
   host: string;
   port: number;
   configuredPort: number;
@@ -454,6 +458,7 @@ export interface AgentStatusResponse {
   unsyncedRequestCount?: number;
   weekdayLimitMinutes?: number;
   weekendLimitMinutes?: number;
+  lockedByParent?: boolean;
   quotaLocked?: boolean;
   remainingSecondsToday?: number | null;
   activePolicyBullets?: string[];

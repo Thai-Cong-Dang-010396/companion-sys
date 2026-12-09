@@ -16,6 +16,7 @@ from ogk_agent.local_store import AgentLocalStore, new_idempotency_key
 from ogk_agent.process_monitor import (
     compute_device_fingerprint,
     detect_active_category,
+    discover_installed_and_running_apps,
     get_os_idle_seconds,
     scan_and_enforce_processes,
     show_native_block_dialog,
@@ -32,6 +33,7 @@ from ogk_shared.schemas import (
     BatchSyncRequest,
     BatchSyncResponse,
     BlockedProcessPopupSchema,
+    DiscoveredAppSchema,
     EnrollmentPairRequest,
     EnrollmentPairResponse,
     HeartbeatRequest,
@@ -63,11 +65,26 @@ def build_dns_policy_from_store(
     game_budget_locked = bool(
         game_budget and game_budget.locked and not is_paused
     )
+    locked_by_parent = bool(state.get("locked_by_parent"))
+    quota_locked = bool(state.get("quota_locked")) and not is_paused
+    schedule_locked = bool(state.get("schedule_locked")) and not is_paused
+    device_locked = locked_by_parent or quota_locked or schedule_locked
+    lock_reason = (
+        "Phụ huynh đã khóa máy"
+        if locked_by_parent
+        else "Ngoài khung giờ lịch tuần 7×48"
+        if schedule_locked
+        else "Hết hạn mức sử dụng hôm nay"
+        if quota_locked
+        else ""
+    )
     return DnsPolicyConfig(
         age_tier=policy.ageTier.value,
         safe_search_enabled=bool(policy.safeSearchEnabled),
         block_doh=bool(settings.block_doh_endpoints),
         game_budget_locked=game_budget_locked,
+        device_locked=device_locked,
+        device_lock_reason=lock_reason,
         category_policies=cat_policies,
         block_mode=(
             settings.dns_block_mode
@@ -101,6 +118,25 @@ class AgentSyncWorker:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
         self._wake_event: asyncio.Event | None = None
+        self._last_dialog_shown: dict[tuple[str, str], float] = {}
+        self._cached_discovered_apps: list[dict[str, Any]] = []
+        self._last_discovery_mono: float = -1e9
+        self._force_rescan_next: bool = False
+        self._applied_cmd_ids: list[str] = []
+
+    async def refresh_discovered_apps(self, *, force: bool = False) -> list[dict[str, Any]]:
+        now_mono = time.monotonic()
+        if (
+            force
+            or not self._cached_discovered_apps
+            or (now_mono - self._last_discovery_mono >= 45.0)
+        ):
+            discovered = await asyncio.to_thread(discover_installed_and_running_apps)
+            self._cached_discovered_apps = discovered
+            self._last_discovery_mono = time.monotonic()
+            if discovered:
+                self.store.merge_discovered_apps(discovered)
+        return list(self._cached_discovered_apps)
 
     def _ensure_loop_events(self) -> tuple[asyncio.Event, asyncio.Event]:
         loop = asyncio.get_running_loop()
@@ -187,6 +223,8 @@ class AgentSyncWorker:
             )
             try:
                 await self.pull_policy(client=client)
+                await self.refresh_discovered_apps(force=True)
+                await self.send_heartbeat_once()
                 await self.flush_buffered_events(client=client)
                 await self.flush_unsynced_requests(client=client)
                 await self.flush_pending_consent(client=client)
@@ -337,19 +375,39 @@ class AgentSyncWorker:
         title = str(cmd.get("title") or cmd_type)
         message = str(cmd.get("message") or "")
         sent_at = str(cmd.get("sentAt") or "")
+        payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
+        cmd_policy_ver = payload.get("policyVersion") or cmd.get("policyVersion")
 
-        if cmd_type == "lock_now":
-            self.store.set_locked_by_parent(True)
-        elif cmd_type == "unlock":
-            self.store.set_locked_by_parent(False)
-        elif cmd_type == "add_minutes_15":
-            self.store.add_bonus_minutes(15)
-        elif cmd_type == "pause_today":
-            self.store.set_limit_paused_today(True)
-        elif cmd_type == "wipe_child_data":
-            self.store.wipe_child_data()
+        already_applied = cmd_id in self._applied_cmd_ids
+        if not already_applied:
+            self._applied_cmd_ids.append(cmd_id)
+            if len(self._applied_cmd_ids) > 100:
+                self._applied_cmd_ids = self._applied_cmd_ids[-100:]
 
-        if cmd_type in ("break_15", "pause_today", "lock_now", "unlock"):
+        state = self.store.get_state_row()
+        local_policy_ver = int(state.get("policy_version") or 0)
+        already_synced_via_pull = (
+            cmd_policy_ver is not None and int(cmd_policy_ver) <= local_policy_ver
+        )
+
+        if not already_applied:
+            if cmd_type == "lock_now":
+                self.store.set_locked_by_parent(True)
+                self._wake_loops()
+            elif cmd_type == "unlock":
+                self.store.set_locked_by_parent(False)
+            elif cmd_type == "add_minutes_15":
+                if not already_synced_via_pull:
+                    self.store.add_bonus_minutes(15)
+            elif cmd_type == "pause_today":
+                self.store.set_limit_paused_today(True)
+            elif cmd_type == "wipe_child_data":
+                self.store.wipe_child_data()
+            elif cmd_type == "rescan_apps":
+                self._force_rescan_next = True
+                self._wake_loops()
+
+        if cmd_type in ("break_15", "pause_today", "lock_now", "unlock", "add_minutes_15"):
             self.store.set_active_notice(
                 RemoteCommandNoticeSchema(
                     id=cmd_id,
@@ -440,6 +498,27 @@ class AgentSyncWorker:
             return None
 
         proc_report = await self._enforce_processes_once(grace.enforce_strict_controls)
+        force_rescan = self._force_rescan_next
+        self._force_rescan_next = False
+        discovered = await self.refresh_discovered_apps(force=force_rescan)
+        running_set = {e.lower() for e in proc_report.running_executables}
+        discovered_payload = [
+            DiscoveredAppSchema(
+                appId=str(item["appId"]),
+                name=str(item["name"]),
+                executableName=str(item["executableName"]),
+                executablePath=item.get("executablePath"),
+                sha256=item.get("sha256"),
+                category=item.get("category") or "Giải trí",
+                iconType=item.get("iconType") or "math",
+                publisher=str(item.get("publisher") or ""),
+                version=str(item.get("version") or ""),
+                running=bool(item.get("running"))
+                or str(item.get("executableName") or "").lower() in running_set,
+                source="os_discovery",
+            )
+            for item in discovered
+        ]
 
         is_quota_locked = bool(state.get("quota_locked"))
         is_schedule_locked = bool(state.get("schedule_locked"))
@@ -480,6 +559,7 @@ class AgentSyncWorker:
             categoryUsageSeconds=cat_usage_sec,
             activeCategory=state.get("active_category"),
             activeProcesses=proc_report.running_executables[:20],
+            discoveredApps=discovered_payload,
         )
 
         if self._external_client is None:
@@ -517,9 +597,6 @@ class AgentSyncWorker:
                     )
                 )
 
-            if hb.policyOutdated:
-                await self.pull_policy(client=client)
-
             for pending_cmd in hb.pendingCommands:
                 self.apply_emergency_command(pending_cmd.model_dump())
                 await client.post(
@@ -527,6 +604,11 @@ class AgentSyncWorker:
                     headers=self._auth_headers(),
                     json={"deviceId": str(state["device_id"]), "status": "acked"},
                 )
+
+            if hb.policyOutdated:
+                await self.pull_policy(client=client)
+                if discovered:
+                    self.store.merge_discovered_apps(discovered)
 
             await self.flush_buffered_events(client=client)
             await self.flush_unsynced_requests(client=client)
@@ -603,8 +685,13 @@ class AgentSyncWorker:
                 elif frame.get("type") == "policy:updated":
                     try:
                         await self.pull_policy()
+                        if self._cached_discovered_apps:
+                            self.store.merge_discovered_apps(self._cached_discovered_apps)
                     except httpx.HTTPError:
                         pass
+                elif frame.get("type") == "apps:rescan":
+                    self._force_rescan_next = True
+                    self._wake_loops()
                 elif frame.get("type") == "report:updated":
                     try:
                         await self.pull_reports()
@@ -748,16 +835,23 @@ class AgentSyncWorker:
                 acknowledged=False,
             )
             recorded = self.store.record_blocked_popup(popup)
+            dialog_key = (popup.appId, popup.processName.lower())
+            now_mono = time.monotonic()
+            last_shown = self._last_dialog_shown.get(dialog_key, -1e9)
+            should_show_native = self.settings.native_block_popup and (
+                recorded or (now_mono - last_shown >= 6.0)
+            )
+            if should_show_native:
+                self._last_dialog_shown[dialog_key] = now_mono
+                show_native_block_dialog(
+                    app_name=popup.appName,
+                    process_name=popup.processName,
+                    reason=popup.reason,
+                    matched_by=popup.matchedBy,
+                    matched_sha256=popup.matchedSha256,
+                    duration_label=popup.durationLabel,
+                )
             if recorded:
-                if self.settings.native_block_popup:
-                    show_native_block_dialog(
-                        app_name=popup.appName,
-                        process_name=popup.processName,
-                        reason=popup.reason,
-                        matched_by=popup.matchedBy,
-                        matched_sha256=popup.matchedSha256,
-                        duration_label=popup.durationLabel,
-                    )
                 event_type = (
                     "process_renamed_detected"
                     if popup.matchedBy == "sha256"

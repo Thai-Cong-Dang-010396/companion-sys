@@ -368,6 +368,22 @@ export class AgentHttpClient {
     return res.blockedPopups;
   }
 
+  public async rescanApps(
+    signal?: AbortSignal
+  ): Promise<AgentStatusResponse> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.rescanApps();
+    }
+    const res = await this.request<{ status: AgentStatusResponse }>(
+      '/api/v1/agent/apps/rescan',
+      {
+        method: 'POST',
+        signal,
+      }
+    );
+    return res.status;
+  }
+
   public async getDnsStatus(signal?: AbortSignal): Promise<DnsProxyStats> {
     if (this.opts.isMockMode()) {
       return this.opts.mockAdapter.getDnsStatus();
@@ -642,6 +658,20 @@ export class ParentHttpClient {
             ? { sha256Hashes: options.sha256Hashes }
             : {}),
         },
+        signal,
+      }
+    );
+  }
+
+  public async rescanApps(signal?: AbortSignal): Promise<AppRule[]> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.getApps();
+    }
+    const deviceId = this.requireDeviceId('/api/v1/devices/{deviceId}/apps/rescan');
+    return this.request<AppRule[]>(
+      `/api/v1/devices/${deviceId}/apps/rescan`,
+      {
+        method: 'POST',
         signal,
       }
     );

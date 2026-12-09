@@ -68,6 +68,17 @@ export const INITIAL_APPS: AppRule[] = [
       '9c4d1f2e3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d',
     ],
   },
+  {
+    id: 'app-notepad',
+    name: 'Notepad / Ghi chú',
+    verification: 'C:\\Windows\\System32\\notepad.exe · SHA-256 tự động',
+    category: 'Học tập',
+    scheduleText: 'Mở · Test chặn & chống đổi tên .exe',
+    enabled: true,
+    iconType: 'math',
+    executableNames: ['notepad.exe'],
+    sha256Hashes: [],
+  },
 ];
 
 export const INITIAL_WEB_CATEGORIES: WebCategoryRule[] = [

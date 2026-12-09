@@ -208,6 +208,9 @@ class DeviceAppRule(Base):
     icon_type: Mapped[str] = mapped_column(String(24), default="math")
     executables_json: Mapped[str] = mapped_column(Text, default="[]")
     sha256_hashes_json: Mapped[str] = mapped_column(Text, default="[]")
+    executable_paths_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(32), default="seed")
+    running_now: Mapped[bool] = mapped_column(Boolean, default=False)
     block_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     block_duration_label: Mapped[str | None] = mapped_column(
         String(120), nullable=True

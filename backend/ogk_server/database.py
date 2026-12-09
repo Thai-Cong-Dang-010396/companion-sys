@@ -78,6 +78,9 @@ class DatabaseManager:
             },
             "device_app_rules": {
                 "sha256_hashes_json": "TEXT NOT NULL DEFAULT '[]'",
+                "executable_paths_json": "TEXT NOT NULL DEFAULT '[]'",
+                "source": "VARCHAR(32) NOT NULL DEFAULT 'seed'",
+                "running_now": "BOOLEAN NOT NULL DEFAULT 0",
                 "block_reason": "TEXT",
                 "block_duration_label": "VARCHAR(120)",
                 "block_until": "DATETIME",

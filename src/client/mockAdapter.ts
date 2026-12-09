@@ -192,6 +192,7 @@ export class OgkMockAdapter {
     const nowIso = new Date().toISOString();
     return {
       running: true,
+      ipv6Listening: true,
       host: '127.0.0.1',
       port: 53,
       configuredPort: 53,
@@ -207,10 +208,13 @@ export class OgkMockAdapter {
         isElevated: true,
         systemDnsEnforced: true,
         dohBrowserPolicyEnforced: true,
+        ipv6DnsHandled: true,
+        ipv6DnsMode: 'loopback_ipv6',
+        backupPresent: true,
         processKillEnabled: true,
         nativeBlockPopupEnabled: true,
         blockDohEndpoints: true,
-        dnsServerConfigured: '127.0.0.1',
+        dnsServerConfigured: '127.0.0.1, ::1',
         adaptersUpdated: ['Wi-Fi'],
       },
       recentEvents: [
@@ -600,7 +604,14 @@ export class OgkMockAdapter {
           return;
         }
       } else {
-        this.activeSecondsToday += clamped;
+        const { effectiveDailyLimit } = this.resolveEffectiveLimits();
+        const limitSec = Math.max(60, effectiveDailyLimit * 60);
+        const prevSec = this.activeSecondsToday;
+        let nextSec = prevSec + clamped;
+        if (prevSec <= limitSec && nextSec > limitSec) {
+          nextSec = limitSec;
+        }
+        this.activeSecondsToday = nextSec;
         this.categorySeconds[this.activeCategory] =
           (this.categorySeconds[this.activeCategory] ?? 0) + clamped;
         this.state.usedMinutesToday = Math.floor(this.activeSecondsToday / 60);
@@ -731,8 +742,7 @@ export class OgkMockAdapter {
     const isLocked =
       Boolean(this.state.lockedByParent) ||
       Boolean(this.state.scheduleLocked) ||
-      quotaLocked ||
-      this.state.remoteNotice?.type === 'lock_now';
+      quotaLocked;
     const serviceStatus = isLocked
       ? 'locked'
       : this.state.limitPausedToday || this.state.isIdlePaused
@@ -759,6 +769,7 @@ export class OgkMockAdapter {
       remainingSecondsToday,
       weekdayLimitMinutes,
       weekendLimitMinutes,
+      lockedByParent: Boolean(this.state.lockedByParent),
       quotaLocked,
       activePolicyBullets: [...profile.bullets],
       entertainmentRemaining: this.state.entertainmentRemaining,
@@ -1452,7 +1463,42 @@ export class OgkMockAdapter {
     });
 
     let notice: RemoteCommandNotice;
-    if (type === 'break_15') {
+    if (type === 'add_minutes_15') {
+      this.advanceQuotaClock();
+      const prevLimit = this.resolveEffectiveLimits().effectiveDailyLimit;
+      if (this.state.limitPausedToday) {
+        this.state.limitPausedToday = false;
+      }
+      let effectiveDelta = 15;
+      if (
+        this.activeSecondsToday > prevLimit * 60 ||
+        this.state.usedMinutesToday > prevLimit
+      ) {
+        const overMins =
+          Math.max(
+            this.state.usedMinutesToday,
+            Math.ceil(this.activeSecondsToday / 60)
+          ) - prevLimit;
+        effectiveDelta = Math.max(15, overMins + 15);
+      }
+      this.state.bonusMinutes += effectiveDelta;
+      this.state.entertainmentRemaining += 15;
+      this.graceRemainingSeconds = 0;
+      this.state.graceRemainingSeconds = 0;
+      this.state.quotaLocked = false;
+      this.state.activeWarningLevel = null;
+      this.warnedLevels.clear();
+      this.reevaluateQuotaLock(false);
+      this.lastTickPerfMs = performance.now();
+      this.tickRemainderMs = 0;
+      notice = {
+        id: `cmd-${Date.now()}`,
+        type,
+        title: 'Cộng thêm 15 phút',
+        message: 'Phụ huynh vừa cộng thêm 15 phút sử dụng máy hôm nay.',
+        sentAt,
+      };
+    } else if (type === 'break_15') {
       notice = {
         id: `cmd-${Date.now()}`,
         type,
@@ -1467,6 +1513,7 @@ export class OgkMockAdapter {
       this.state.scheduleLocked = false;
       this.graceRemainingSeconds = 0;
       this.state.graceRemainingSeconds = 0;
+      this.state.activeWarningLevel = null;
       notice = {
         id: `cmd-${Date.now()}`,
         type,
@@ -1480,6 +1527,7 @@ export class OgkMockAdapter {
         this.state.quotaLocked = false;
         this.graceRemainingSeconds = 0;
         this.state.graceRemainingSeconds = 0;
+        this.state.activeWarningLevel = null;
         this.state.limitPausedToday = true;
       }
       this.lastTickPerfMs = performance.now();
@@ -1495,7 +1543,10 @@ export class OgkMockAdapter {
         sentAt,
       };
     } else {
+      this.advanceQuotaClock();
       this.state.lockedByParent = true;
+      this.lastTickPerfMs = performance.now();
+      this.tickRemainderMs = 0;
       const cleanedReason = options?.reason?.trim();
       const cleanedDuration =
         options?.durationLabel?.trim() ||
@@ -2084,6 +2135,14 @@ export class OgkMockAdapter {
     }
 
     this.emit({ type: 'device:snapshot', payload: await this.getSnapshot() });
+    return this.getAgentStatus();
+  }
+
+  public async getApps(): Promise<AppRule[]> {
+    return structuredClone(this.state.apps);
+  }
+
+  public async rescanApps(): Promise<AgentStatusResponse> {
     return this.getAgentStatus();
   }
 }

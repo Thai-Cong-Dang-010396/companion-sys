@@ -295,6 +295,9 @@ export default function App() {
           } else if (event.payload.type === 'unlock') {
             setLockedByParent(false);
             setQuotaLocked(false);
+          } else if (event.payload.type === 'add_minutes_15') {
+            setQuotaLocked(false);
+            setGraceRemainingSeconds(0);
           }
           break;
         case 'rule:updated':
@@ -645,6 +648,25 @@ export default function App() {
     }
   };
 
+  const handleRescanApps = async () => {
+    setPendingActionKey('rescan-apps');
+    try {
+      const updated = await client.parent.rescanApps();
+      setApps(updated);
+      showActionSuccess(
+        'Đã gửi lệnh quét lại ứng dụng thực tế trên máy trẻ. Danh sách sẽ tự động cập nhật sau vài giây.'
+      );
+    } catch (err) {
+      if (!handleParentUnauthorized(err)) {
+        showActionError(
+          formatParentApiError(err, 'Không thể gửi lệnh quét lại ứng dụng.')
+        );
+      }
+    } finally {
+      setPendingActionKey(null);
+    }
+  };
+
   const handleChangeWebPolicy = async (
     id: string,
     policy: WebPolicy,
@@ -819,8 +841,12 @@ export default function App() {
     const prevNotice = remoteNotice;
     const prevPaused = limitPausedToday;
     const prevLocked = lockedByParent;
+    const prevQuotaLocked = quotaLocked;
+    const prevBonus = bonusMinutes;
+    const prevEntertainment = entertainmentRemaining;
 
     const labelMap: Record<RemoteCommandNotice['type'], string> = {
+      add_minutes_15: 'Cộng thêm 15 phút',
       break_15: 'Cho nghỉ 15 phút',
       pause_today: 'Tạm dừng giới hạn hôm nay',
       lock_now: 'Khóa máy ngay',
@@ -833,15 +859,34 @@ export default function App() {
       minute: '2-digit',
     });
 
-    if (type === 'pause_today') {
+    if (type === 'add_minutes_15') {
+      const nextLimit = dailyLimitMinutes + 15;
+      const neededDelta =
+        usedMinutesToday > dailyLimitMinutes
+          ? usedMinutesToday - dailyLimitMinutes + 15
+          : 15;
+      setLimitPausedToday(false);
+      setBonusMinutes((prev) => prev + neededDelta);
+      setEntertainmentRemaining((prev) => prev + 15);
+      setQuotaLocked(false);
+      setGraceRemainingSeconds(0);
+      setActiveWarningLevel(null);
+      if (usedMinutesToday < nextLimit + (neededDelta - 15)) {
+        setQuotaLocked(false);
+      }
+    } else if (type === 'pause_today') {
       setLimitPausedToday(true);
       setQuotaLocked(false);
+      setGraceRemainingSeconds(0);
+      setActiveWarningLevel(null);
     } else if (type === 'lock_now') {
       setLockedByParent(true);
     } else if (type === 'unlock') {
       setLockedByParent(false);
-      if (quotaLocked) {
+      if (quotaLocked || graceRemainingSeconds > 0) {
         setQuotaLocked(false);
+        setGraceRemainingSeconds(0);
+        setActiveWarningLevel(null);
         setLimitPausedToday(true);
       }
     }
@@ -859,7 +904,9 @@ export default function App() {
       type,
       title: labelMap[type],
       message:
-        type === 'break_15'
+        type === 'add_minutes_15'
+          ? 'Phụ huynh vừa cộng thêm 15 phút sử dụng máy hôm nay.'
+          : type === 'break_15'
           ? 'Phụ huynh tạm dừng đồng hồ giới hạn 15 phút để con nghỉ ngơi mắt.'
           : type === 'pause_today'
           ? 'Phụ huynh đã bỏ giới hạn thời gian cho riêng hôm nay.'
@@ -884,6 +931,9 @@ export default function App() {
         setRemoteNotice(prevNotice);
         setLimitPausedToday(prevPaused);
         setLockedByParent(prevLocked);
+        setQuotaLocked(prevQuotaLocked);
+        setBonusMinutes(prevBonus);
+        setEntertainmentRemaining(prevEntertainment);
         if (!handleParentUnauthorized(err)) {
           showActionError(
             formatParentApiError(err, 'Không thể gửi lệnh điều khiển từ xa.')
@@ -1228,6 +1278,7 @@ export default function App() {
               onSelectTab={setActiveTab}
               apps={apps}
               onToggleApp={handleToggleApp}
+              onRescanApps={handleRescanApps}
               webCategories={webCategories}
               onChangeWebPolicy={handleChangeWebPolicy}
               safeSearchEnabled={safeSearchEnabled}

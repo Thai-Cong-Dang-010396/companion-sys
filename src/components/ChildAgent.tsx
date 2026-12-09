@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Award,
@@ -50,6 +50,17 @@ function formatDuration(mins: number): string {
   if (h === 0) return `${m}p`;
   if (m === 0) return `${h}g`;
   return `${h}g ${m}p`;
+}
+
+function formatExactClock(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = clamped % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function formatFriendlySubmitError(err: unknown, agentBaseUrl: string): string {
@@ -155,6 +166,26 @@ export function ChildAgent({
   const [completingTaskId, setCompletingTaskId] = useState<string | null>(null);
   const [demoDrawerOpen, setDemoDrawerOpen] = useState<boolean>(false);
   const [demoBusy, setDemoBusy] = useState<boolean>(false);
+  const [rescanningApps, setRescanningApps] = useState<boolean>(false);
+  const [rescanNotice, setRescanNotice] = useState<string | null>(null);
+
+  const handleRescanMachineApps = async () => {
+    if (rescanningApps) return;
+    setRescanningApps(true);
+    setRescanNotice(null);
+    try {
+      await client.agent.rescanApps();
+      await refreshStatus();
+      setRescanNotice('Đã cập nhật danh sách ứng dụng thực tế trên máy.');
+      window.setTimeout(() => setRescanNotice(null), 4000);
+    } catch (err) {
+      setRescanNotice(
+        formatFriendlySubmitError(err, client.getConfig().agentBaseUrl)
+      );
+    } finally {
+      setRescanningApps(false);
+    }
+  };
 
   const usedMinutesToday = status?.usedMinutesToday ?? 0;
   const dailyLimitMinutes = status?.dailyLimitMinutes ?? 120;
@@ -163,22 +194,97 @@ export function ChildAgent({
   const limitPausedToday = status?.limitPausedToday ?? false;
   const isQuotaLocked = Boolean(status?.quotaLocked) && !limitPausedToday;
   const isScheduleLocked = Boolean(status?.scheduleLocked) && !limitPausedToday;
+  const isLockedByParent =
+    Boolean(status?.lockedByParent) ||
+    (status?.serviceStatus === 'locked' && !isQuotaLocked && !isScheduleLocked);
+  const isDeviceLocked =
+    status !== null &&
+    (status.serviceStatus === 'locked' ||
+      Boolean(status.lockedByParent) ||
+      isQuotaLocked ||
+      isScheduleLocked);
   const graceRemainingSeconds = status?.graceRemainingSeconds ?? 0;
   const activeWarningLevel = status?.activeWarningLevel ?? null;
   const isIdlePaused = Boolean(status?.isIdlePaused);
   const clockTamperCount = status?.clockTamperCount ?? 0;
 
+  const [liveRemainingSeconds, setLiveRemainingSeconds] = useState<
+    number | null
+  >(null);
+  const [liveGraceSeconds, setLiveGraceSeconds] = useState<number>(0);
+
+  useEffect(() => {
+    if (!status) {
+      setLiveRemainingSeconds(null);
+      setLiveGraceSeconds(0);
+      return;
+    }
+    const nextRemaining =
+      status.remainingSecondsToday !== undefined &&
+      status.remainingSecondsToday !== null
+        ? Math.max(0, status.remainingSecondsToday)
+        : Math.max(0, (status.remainingMinutesToday ?? 0) * 60);
+    setLiveRemainingSeconds(nextRemaining);
+    setLiveGraceSeconds(Math.max(0, status.graceRemainingSeconds ?? 0));
+  }, [
+    status?.remainingSecondsToday,
+    status?.remainingMinutesToday,
+    status?.graceRemainingSeconds,
+    status?.syncedAt,
+    status?.serviceStatus,
+    status?.limitPausedToday,
+    status?.quotaLocked,
+    status?.lockedByParent,
+    status?.scheduleLocked,
+  ]);
+
+  useEffect(() => {
+    if (!status || isDeviceLocked || limitPausedToday || isIdlePaused) {
+      return;
+    }
+    if (liveGraceSeconds > 0) {
+      const timer = window.setInterval(() => {
+        setLiveGraceSeconds((prev) => (prev > 0 ? prev - 1 : 0));
+      }, 1000);
+      return () => window.clearInterval(timer);
+    }
+    if (
+      status.serviceStatus === 'running' &&
+      liveRemainingSeconds !== null &&
+      liveRemainingSeconds > 0
+    ) {
+      const timer = window.setInterval(() => {
+        setLiveRemainingSeconds((prev) =>
+          prev !== null && prev > 0 ? prev - 1 : 0
+        );
+      }, 1000);
+      return () => window.clearInterval(timer);
+    }
+  }, [
+    status?.serviceStatus,
+    isDeviceLocked,
+    limitPausedToday,
+    isIdlePaused,
+    liveGraceSeconds > 0,
+    liveRemainingSeconds !== null && liveRemainingSeconds > 0,
+  ]);
+
+  const effectiveRemainingSec =
+    liveRemainingSeconds ??
+    (remainingSeconds !== null
+      ? Math.max(0, remainingSeconds)
+      : Math.max(0, remainingMinutes * 60));
+
   const formatCountdownDisplay = () => {
     if (!status) return '--';
     if (limitPausedToday) return 'Mở';
-    if (isQuotaLocked) return '0p';
-    if (remainingSeconds !== null && remainingSeconds > 0 && remainingSeconds <= 300) {
-      const m = Math.floor(remainingSeconds / 60);
-      const s = remainingSeconds % 60;
-      return `${m}:${String(s).padStart(2, '0')}`;
-    }
-    return `${remainingMinutes}p`;
+    if (isQuotaLocked) return '00:00';
+    if (liveGraceSeconds > 0) return `${liveGraceSeconds}s`;
+    return formatExactClock(effectiveRemainingSec);
   };
+
+  const countdownDisplayText = formatCountdownDisplay();
+  const effectiveDailyLimitSec = Math.max(60, dailyLimitMinutes * 60);
 
   const usedRatio = !status
     ? 0
@@ -186,16 +292,14 @@ export function ChildAgent({
     ? 0.35
     : isQuotaLocked
     ? 1
-    : remainingSeconds !== null
-    ? Math.min(
+    : Math.min(
         1,
         Math.max(
           0,
-          (dailyLimitMinutes * 60 - remainingSeconds) /
-            Math.max(60, dailyLimitMinutes * 60)
+          (effectiveDailyLimitSec - effectiveRemainingSec) /
+            effectiveDailyLimitSec
         )
-      )
-    : Math.min(1, usedMinutesToday / Math.max(1, dailyLimitMinutes));
+      );
 
   const radius = 58;
   const circumference = 2 * Math.PI * radius;
@@ -618,7 +722,11 @@ export function ChildAgent({
                   <Globe className="w-3.5 h-3.5 text-[#0284C7]" />
                   <span>
                     DNS {status?.dnsStats?.host ?? '127.0.0.1'}:
-                    {status?.dnsStats?.port ?? 53} · Chặn DoH · SHA-256
+                    {status?.dnsStats?.port ?? 53}
+                    {status?.dnsStats?.systemEnforcement?.systemDnsEnforced
+                      ? ' (OS thật)'
+                      : ''}{' '}
+                    · Chặn DoH · SHA-256
                   </span>
                 </span>
                 {status?.policySignature && (
@@ -660,7 +768,9 @@ export function ChildAgent({
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2 py-0.5 rounded-md bg-[#FFE4E6] text-[#9F1239] text-[11px] font-bold uppercase tracking-wide">
-                            Đã đóng ứng dụng bị chặn (Không im lặng)
+                            {activePopup.matchedBy === 'device_lock'
+                              ? 'Đã đóng khi máy đang khóa (Không im lặng)'
+                              : 'Đã đóng ứng dụng bị chặn (Không im lặng)'}
                           </span>
                           {activePopup.matchedBy === 'sha256' && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EEF2FF] border border-[#C7D2FE] text-[#3730A3] text-[11px] font-bold">
@@ -922,7 +1032,7 @@ export function ChildAgent({
             )}
 
             {/* 60s Save-Work Grace Period Countdown Banner */}
-            {graceRemainingSeconds > 0 && (
+            {liveGraceSeconds > 0 && (
               <div
                 role="alert"
                 className="rounded-2xl bg-gradient-to-r from-[#FFFBEB] to-[#FFF1F2] border-2 border-[#F59E0B] px-4 py-4 space-y-2 shadow-xs"
@@ -934,7 +1044,7 @@ export function ChildAgent({
                     </div>
                     <div>
                       <div className="font-display font-bold text-[15px] text-[#78350F]">
-                        Ân hạn lưu bài: Còn {graceRemainingSeconds} giây trước khi khóa máy!
+                        Ân hạn lưu bài: Còn {liveGraceSeconds} giây trước khi khóa máy!
                       </div>
                       <p className="text-[12.5px] text-[#92400E]">
                         Con hãy nhanh chóng lưu bài tập hoặc tài liệu đang làm. Có thể bấm “Xin thêm giờ” nếu cần.
@@ -942,7 +1052,7 @@ export function ChildAgent({
                     </div>
                   </div>
                   <span className="font-display font-extrabold text-[22px] text-[#BE123C] tabular-nums shrink-0">
-                    {graceRemainingSeconds}s
+                    {liveGraceSeconds}s
                   </span>
                 </div>
                 <div className="h-2 w-full rounded-full bg-[#FDE68A] overflow-hidden">
@@ -951,7 +1061,7 @@ export function ChildAgent({
                     style={{
                       width: `${Math.min(
                         100,
-                        Math.round((graceRemainingSeconds / 60) * 100)
+                        Math.round((liveGraceSeconds / 60) * 100)
                       )}%`,
                     }}
                   />
@@ -1107,9 +1217,9 @@ export function ChildAgent({
                       r={radius}
                       fill="none"
                       stroke={
-                        isQuotaLocked
+                        isDeviceLocked
                           ? '#E11D48'
-                          : limitPausedToday
+                          : limitPausedToday || isIdlePaused
                           ? '#F59E0B'
                           : 'url(#childRingGrad)'
                       }
@@ -1120,17 +1230,29 @@ export function ChildAgent({
                       className="transition-all duration-500"
                     />
                   </svg>
-                  <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                    <span className="font-display text-[28px] font-extrabold text-[#102A43] leading-none tabular-nums">
-                      {formatCountdownDisplay()}
+                  <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-2">
+                    <span
+                      className={`font-display font-extrabold text-[#102A43] leading-none tabular-nums ${
+                        countdownDisplayText.length >= 6
+                          ? 'text-[22px]'
+                          : 'text-[26px]'
+                      }`}
+                    >
+                      {countdownDisplayText}
                     </span>
-                    <span className="text-[11.5px] font-medium text-[#64748B] mt-1">
+                    <span className="text-[11px] font-medium text-[#64748B] mt-1 leading-tight">
                       {!status
                         ? 'chưa đồng bộ'
                         : isQuotaLocked
-                        ? 'đã hết giờ hôm nay'
+                        ? 'hết giờ hôm nay'
                         : limitPausedToday
-                        ? 'đang tạm dừng'
+                        ? 'tạm dừng giới hạn'
+                        : isDeviceLocked
+                        ? 'đang khóa · tạm dừng'
+                        : liveGraceSeconds > 0
+                        ? 'ân hạn lưu bài'
+                        : isIdlePaused
+                        ? 'tạm dừng (không thao tác)'
                         : 'còn lại hôm nay'}
                     </span>
                   </div>
@@ -1377,6 +1499,75 @@ export function ChildAgent({
                 )}
               </div>
             </div>
+
+            {/* Real OS-Discovered Applications on this Child Machine */}
+            {status && (status.apps ?? []).length > 0 && (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-display text-[13px] font-bold tracking-wide text-[#102A43] uppercase">
+                    Ứng dụng trên máy này ({status.apps.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => void handleRescanMachineApps()}
+                    disabled={rescanningApps}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white hover:bg-[#F0FDFA] border border-[#CBD5E1] hover:border-[#0F766E] text-[#0F766E] text-[12px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {rescanningApps ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Quét lại máy</span>
+                  </button>
+                </div>
+                {rescanNotice && (
+                  <div className="text-[12px] text-[#0F766E] bg-[#F0FDFA] border border-[#99F6E4] rounded-lg px-3 py-1.5">
+                    {rescanNotice}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {status.apps.slice(0, 12).map((app) => (
+                    <div
+                      key={`child-app-${app.id}`}
+                      className="flex items-start justify-between gap-3 px-3.5 py-3 rounded-xl border border-[#E2E8F0] bg-white"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <AppIconTile type={app.iconType} size="sm" />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[13.5px] text-[#102A43] truncate">
+                              {app.name}
+                            </span>
+                            {app.runningNow && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[10.5px] font-semibold text-[#047857]">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#10B981]" />
+                                Đang chạy
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11.5px] text-[#64748B] font-mono-num truncate">
+                            {app.executableNames?.[0] || app.verification}
+                            {app.sha256Hashes?.[0]
+                              ? ` · SHA-256: ${app.sha256Hashes[0].slice(0, 8)}…`
+                              : ''}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                          app.enabled
+                            ? 'bg-[#D1FAE5] text-[#065F46]'
+                            : 'bg-[#FFE4E6] text-[#BE123C]'
+                        }`}
+                      >
+                        {app.enabled ? 'Được dùng' : 'Đang chặn'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* App / Web Block Reasons + Request Unblock */}
             {status && (
@@ -1846,6 +2037,249 @@ export function ChildAgent({
         </div>
       </div>
 
+      {/* Full-Screen Strict Lock Screen Overlay when device is locked (parent lock, quota lock, or schedule lock) */}
+      {isDeviceLocked && status && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="child-strict-lock-title"
+          className="fixed inset-0 z-40 overflow-y-auto bg-[#0F172A]/95 backdrop-blur-md px-4 pt-[132px] lg:pt-[112px] pb-10"
+        >
+          <div className="max-w-3xl mx-auto">
+            <div className="rounded-2xl bg-white border border-[#E2E8F0] shadow-2xl overflow-hidden">
+              {/* Lock Banner Header */}
+              <div className="bg-[#9F1239] text-white px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3.5">
+                  <div className="w-11 h-11 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0 mt-0.5">
+                    {isScheduleLocked ? (
+                      <Calendar className="w-5 h-5 text-white" />
+                    ) : (
+                      <Lock className="w-5 h-5 text-white" />
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[11.5px] font-semibold uppercase tracking-wider text-[#FFE4E6]">
+                      Chế độ khóa nghiêm ngặt · {status.deviceName || 'Thiết bị của con'}
+                    </div>
+                    <h2
+                      id="child-strict-lock-title"
+                      className="font-display text-xl sm:text-[22px] font-bold text-white leading-snug"
+                    >
+                      {isScheduleLocked
+                        ? 'Máy đang khóa — Ngoài khung giờ cho phép'
+                        : isQuotaLocked
+                        ? 'Máy đã khóa — Hết hạn mức sử dụng hôm nay'
+                        : 'Máy đang khóa theo lệnh của Phụ huynh'}
+                    </h2>
+                    <p className="text-[13.5px] text-[#FFE4E6] leading-relaxed">
+                      {status.remoteNotice?.type === 'lock_now' && status.remoteNotice.message
+                        ? status.remoteNotice.message
+                        : isScheduleLocked
+                        ? 'Hiện đang nằm ngoài ô 30 phút cho phép trên lịch tuần 7×48 do phụ huynh cài đặt.'
+                        : isQuotaLocked
+                        ? `Con đã dùng hết ${formatDuration(dailyLimitMinutes)} được phép hôm nay. Hãy nghỉ ngơi hoặc xin thêm giờ nếu cần làm nốt bài.`
+                        : 'Phụ huynh đang tạm khóa thiết bị. Toàn bộ ứng dụng và trang web thông thường đã bị đóng.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={openAgentConfigModal}
+                  title="Cấu hình cổng / Token OGK-Agent cục bộ"
+                  className="self-start sm:self-center inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[12px] font-medium cursor-pointer shrink-0 font-mono-num"
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  <span>{config.useMock ? 'Mock' : `127.0.0.1:${config.agentPort}`}</span>
+                </button>
+              </div>
+
+              <div className="p-6 space-y-5">
+                {/* Frozen/Zero Exact Timer + Usage Summary */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="rounded-xl bg-[#FFF1F2] border border-[#FECDD3] p-4">
+                    <div className="text-[12px] font-semibold text-[#9F1239]">
+                      Thời gian còn lại
+                    </div>
+                    <div className="font-display text-3xl font-extrabold text-[#881337] tabular-nums mt-1">
+                      {isQuotaLocked ? '00:00' : formatExactClock(effectiveRemainingSec)}
+                    </div>
+                    <div className="text-[12px] text-[#9F1239] mt-1">
+                      {isQuotaLocked
+                        ? 'Đã hết hạn mức hôm nay'
+                        : isLockedByParent
+                        ? 'Đồng hồ đang đóng băng khi khóa'
+                        : 'Chờ tới khung giờ cho phép'}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-4">
+                    <div className="text-[12px] font-semibold text-[#64748B]">
+                      Đã dùng hôm nay
+                    </div>
+                    <div className="font-display text-2xl font-bold text-[#102A43] tabular-nums mt-1">
+                      {formatDuration(usedMinutesToday)}{' '}
+                      <span className="text-[14px] font-semibold text-[#64748B]">
+                        / {formatDuration(dailyLimitMinutes)}
+                      </span>
+                    </div>
+                    <div className="text-[12px] text-[#64748B] mt-1">
+                      T2–T6: {status.weekdayLimitMinutes ?? dailyLimitMinutes}p · T7–CN:{' '}
+                      {status.weekendLimitMinutes ?? dailyLimitMinutes}p
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-4">
+                    <div className="text-[12px] font-semibold text-[#64748B]">
+                      Thực thi trên máy
+                    </div>
+                    <div className="font-display text-[15px] font-bold text-[#102A43] mt-1">
+                      Chặn toàn bộ App &amp; Web
+                    </div>
+                    <div className="text-[12px] text-[#475569] mt-1 font-mono-num">
+                      Process Monitor + DNS 127.0.0.1:53
+                    </div>
+                  </div>
+                </div>
+
+                {/* Unacknowledged Blocked App Explanation inside Lock Screen */}
+                {(() => {
+                  const activeLockPopup = (status.blockedPopups ?? []).find(
+                    (p) => !p.acknowledged
+                  );
+                  if (!activeLockPopup) return null;
+                  return (
+                    <div
+                      role="alert"
+                      className="rounded-xl bg-[#FFF1F2] border border-[#FDA4AF] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-0.5 text-[13px] text-[#881337]">
+                        <div className="font-bold">
+                          Đã đóng ứng dụng: {activeLockPopup.appName} ({activeLockPopup.processName})
+                        </div>
+                        <p className="text-[#9F1239]">{activeLockPopup.reason}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => acknowledgeBlockPopup(activeLockPopup.id)}
+                        className="px-3.5 py-2 rounded-lg bg-[#BE123C] hover:bg-[#9F1239] text-white text-[12.5px] font-semibold cursor-pointer shrink-0 self-start sm:self-center"
+                      >
+                        Con đã hiểu
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {/* Strict Enforcement Rules vs Protected Exceptions */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="rounded-xl bg-[#FFF1F2] border border-[#FECDD3] p-4 space-y-2">
+                    <div className="flex items-center gap-2 font-display font-bold text-[14px] text-[#881337]">
+                      <ShieldAlert className="w-4 h-4 text-[#BE123C] shrink-0" />
+                      <span>Đang bị khóa hoàn toàn</span>
+                    </div>
+                    <ul className="text-[13px] text-[#9F1239] space-y-1.5 leading-relaxed list-disc pl-4">
+                      <li>
+                        Không thể mở trình duyệt, trò chơi, mạng xã hội hay bất kỳ ứng dụng người dùng nào khác (kể cả khi đổi tên tệp thực thi).
+                      </li>
+                      <li>
+                        DNS Proxy cục bộ <span className="font-mono-num font-semibold">127.0.0.1:53</span> trả về <span className="font-mono-num font-semibold">NXDOMAIN</span> cho toàn bộ trang web thông thường.
+                      </li>
+                    </ul>
+                  </div>
+
+                  <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] p-4 space-y-2">
+                    <div className="flex items-center gap-2 font-display font-bold text-[14px] text-[#065F46]">
+                      <PhoneCall className="w-4 h-4 text-[#059669] shrink-0" />
+                      <span>Ngoại lệ an toàn luôn được giữ mở</span>
+                    </div>
+                    <ul className="text-[13px] text-[#065F46] space-y-1.5 leading-relaxed list-disc pl-4">
+                      <li>
+                        <strong>Cuộc gọi khẩn cấp OS:</strong> 111 (Tổng đài trẻ em), 112, 113, 114, 115 luôn mở trên hệ điều hành.
+                      </li>
+                      <li>
+                        <strong>Cổng giáo dục &amp; bảo vệ trẻ em:</strong>{' '}
+                        <span className="font-mono-num">*.edu.vn</span>,{' '}
+                        <span className="font-mono-num">moet.gov.vn</span>,{' '}
+                        <span className="font-mono-num">tongdai111.vn</span>,{' '}
+                        <span className="font-mono-num">treem.gov.vn</span>.
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+
+                {/* Confirmation / Pairing Feedback */}
+                {requestSentToast && (
+                  <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] px-4 py-3 flex items-center gap-2.5 text-[13.5px] font-medium text-[#065F46]">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{requestSentToast}</span>
+                  </div>
+                )}
+
+                {!config.useMock && status.paired === false && (
+                  <div className="rounded-xl bg-[#FFFBEB] border border-[#FCD34D] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <span className="text-[13px] text-[#92400E]">
+                      Máy trẻ chưa ghép đôi với OGK-Server nên yêu cầu xin thêm giờ mới lưu cục bộ.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={openPairDeviceModal}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F766E] text-white text-[12.5px] font-semibold cursor-pointer shrink-0 self-start sm:self-center"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Ghép đôi mã 8 ký tự</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Request Extra Time & Unlock Actions */}
+                <div className="pt-2 border-t border-[#E2E8F0] flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsCustomMinutes(false);
+                        setSelectedMinutes(15);
+                        openRequestModal();
+                      }}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[14px] font-semibold transition-colors cursor-pointer shadow-xs"
+                    >
+                      <Clock className="w-4 h-4" />
+                      <span>Xin thêm giờ</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openUnblockModal('Mở khóa thiết bị', 'app')
+                      }
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white hover:bg-[#F8FAFC] border border-[#CBD5E1] text-[#102A43] text-[13.5px] font-semibold transition-colors cursor-pointer"
+                    >
+                      <span>Xin bố mẹ mở khóa</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal('change_log')}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#475569] text-[13px] font-medium cursor-pointer"
+                    >
+                      <span>Nhật ký thay đổi</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => refreshStatus()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F766E] text-[13px] font-semibold cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Kiểm tra lại</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal 1: Phần mềm này làm gì? */}
       {activeModal === 'what_is_this' && (
         <ModalWrapper
@@ -2100,7 +2534,11 @@ export function ChildAgent({
                   <div className="rounded-xl bg-[#F0FDFA] border border-[#CCFBF1] p-2.5">
                     <div className="text-[11px] text-[#0F766E]">Còn lại</div>
                     <div className="font-display font-bold text-[15px] text-[#0F766E] tabular-nums">
-                      {limitPausedToday ? 'Mở' : `${remainingMinutes}p`}
+                      {limitPausedToday
+                        ? 'Mở'
+                        : isQuotaLocked
+                        ? '00:00'
+                        : formatExactClock(effectiveRemainingSec)}
                     </div>
                   </div>
                   <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-2.5">

@@ -346,3 +346,82 @@ def test_7_task_reward_bonus_hours_flow_unlocks_quota_locked_device(
     assert policy_res["bonusMinutes"] == 15
     assert policy_res["quotaLocked"] is False
     assert policy_res["dailyLimitMinutes"] == 18
+
+
+def test_8_lock_unlock_freeze_and_add_15_minutes_timer_consistency(
+    server_client: TestClient,
+    parent_headers: dict[str, str],
+    agent_store: AgentLocalStore,
+) -> None:
+    # 1. Local countdown freezes cleanly when locked by parent and resumes on unlock
+    agent_store.save_policy(_make_bundle(weekday_limit=3, weekend_limit=3))
+    t0 = datetime(2026, 12, 3, 14, 0, 0, tzinfo=timezone.utc)
+    r_used = agent_store.advance_usage_tick(60, now=t0, mono_now=100.0, apply_grace=False)
+    assert r_used["active_seconds_today"] == 60
+
+    agent_store.set_locked_by_parent(True)
+    # Ticks while locked must NOT decrement remaining seconds
+    r_locked = agent_store.advance_usage_tick(
+        120, now=t0 + timedelta(seconds=120), mono_now=220.0, apply_grace=False
+    )
+    assert r_locked["active_seconds_today"] == 60
+
+    agent_store.set_locked_by_parent(False)
+    # 120s left (3*60 - 60); +120s expires exact 3m quota cleanly
+    r_exhaust = agent_store.advance_usage_tick(
+        120, now=t0 + timedelta(seconds=240), mono_now=340.0, apply_grace=False
+    )
+    assert r_exhaust["quota_locked"] is True
+    assert r_exhaust["active_seconds_today"] == 180
+
+    # Adding +15m after quota lock grants exact +15:00 (900s) above active usage
+    bonus_state = agent_store.add_bonus_minutes(15)
+    assert bonus_state["quota_locked"] is False
+    assert bonus_state["bonus_minutes"] == 15
+    snap = agent_store.snapshot()
+    assert snap["limit_paused_today"] is False
+
+    # 2. Server-side unlock (sets limitPausedToday=True) followed by +15m command
+    # must clear limitPausedToday and unlock timed countdown with >= 15 usable minutes
+    device_id, agent_headers = _pair_test_device(server_client, parent_headers, "timeradd15")
+    server_client.put(
+        f"/api/v1/devices/{device_id}/age-profile",
+        headers=parent_headers,
+        json={
+            "ageTier": "9-11",
+            "weekdayLimitMinutes": 3,
+            "weekendLimitMinutes": 3,
+            "bullets": ["3 phút kiểm thử"],
+        },
+    )
+    server_client.post(
+        "/api/v1/agent-sync/heartbeat",
+        headers=agent_headers,
+        json={
+            "deviceId": device_id,
+            "status": "locked",
+            "usedMinutesToday": 3,
+            "activeSecondsToday": 180,
+            "entertainmentRemaining": 0,
+            "policyVersion": 2,
+            "quotaLocked": True,
+        },
+    )
+    unlock_snap = server_client.post(
+        f"/api/v1/devices/{device_id}/remote-command",
+        headers=parent_headers,
+        json={"type": "unlock"},
+    ).json()
+    assert unlock_snap["quotaLocked"] is False
+    assert unlock_snap["limitPausedToday"] is True
+
+    add15_snap = server_client.post(
+        f"/api/v1/devices/{device_id}/remote-command",
+        headers=parent_headers,
+        json={"type": "add_minutes_15"},
+    ).json()
+    assert add15_snap["limitPausedToday"] is False
+    assert add15_snap["quotaLocked"] is False
+    assert add15_snap["bonusMinutes"] == 15
+    assert add15_snap["dailyLimitMinutes"] == 18
+

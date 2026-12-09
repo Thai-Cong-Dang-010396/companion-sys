@@ -554,6 +554,14 @@ class AgentLocalStore:
             schedule_allowed = is_schedule_slot_allowed(bundle.scheduleMatrix, now_local)
             next_schedule_locked = (not schedule_allowed) and (not bundle.limitPausedToday)
 
+            rem_sec = 0 if next_quota_locked else max(0, eff_limit * 60 - next_active_seconds)
+            next_warning_level = compute_warning_level(
+                rem_sec,
+                next_grace_remaining,
+                next_quota_locked,
+                bool(bundle.limitPausedToday) or bool(bundle.lockedByParent) or next_schedule_locked,
+            )
+
             now_iso = utc_iso()
             report_json = state.get("report_sync_json")
             if bundle.reports is not None:
@@ -580,8 +588,9 @@ class AgentLocalStore:
                 SET device_id = ?, child_id = ?, policy_version = ?, policy_signature_valid = ?,
                     used_minutes_today = ?, active_seconds_today = ?, usage_date = ?, usage_reset_seq = ?,
                     entertainment_remaining = ?, locked_by_parent = ?, quota_locked = ?,
-                    schedule_locked = ?, grace_remaining_seconds = ?, category_seconds_json = ?,
-                    policy_json = ?, report_sync_json = ?, pending_consent_ack = ?, updated_at = ?
+                    schedule_locked = ?, grace_remaining_seconds = ?, active_warning_level = ?,
+                    category_seconds_json = ?, policy_json = ?, report_sync_json = ?,
+                    pending_consent_ack = ?, updated_at = ?
                 WHERE id = 1
                 """,
                 (
@@ -598,6 +607,7 @@ class AgentLocalStore:
                     1 if next_quota_locked else 0,
                     1 if next_schedule_locked else 0,
                     next_grace_remaining,
+                    next_warning_level,
                     json.dumps(cat_seconds, ensure_ascii=False),
                     bundle.model_dump_json(),
                     report_json,
@@ -811,18 +821,30 @@ class AgentLocalStore:
             policy = self.get_policy()
             policy.lockedByParent = locked
             next_quota_locked = int(state.get("quota_locked") or 0)
-            if not locked and next_quota_locked:
+            next_grace = int(state.get("grace_remaining_seconds") or 0)
+            next_warn = state.get("active_warning_level")
+            if not locked and (next_quota_locked or next_grace > 0):
                 # Parent unlocked a quota-locked device -> pause daily limit for today so it stays unlocked
                 next_quota_locked = 0
+                next_grace = 0
+                next_warn = None
                 policy.quotaLocked = False
                 policy.limitPausedToday = True
             self._conn.execute(
                 """
                 UPDATE agent_state
-                SET locked_by_parent = ?, quota_locked = ?, policy_json = ?, updated_at = ?
+                SET locked_by_parent = ?, quota_locked = ?, grace_remaining_seconds = ?,
+                    active_warning_level = ?, policy_json = ?, updated_at = ?
                 WHERE id = 1
                 """,
-                (1 if locked else 0, next_quota_locked, policy.model_dump_json(), utc_iso()),
+                (
+                    1 if locked else 0,
+                    next_quota_locked,
+                    next_grace,
+                    next_warn,
+                    policy.model_dump_json(),
+                    utc_iso(),
+                ),
             )
             self._conn.commit()
 
@@ -830,11 +852,22 @@ class AgentLocalStore:
         with self._lock:
             state = self.get_state_row()
             policy = self.get_policy()
-            policy.bonusMinutes += delta
-            policy.dailyLimitMinutes = compute_effective_daily_limit(policy)
-            policy.entertainmentRemaining += delta
+            prev_limit = compute_effective_daily_limit(policy)
             active_sec = int(state.get("active_seconds_today") or 0)
             used_min = int(state.get("used_minutes_today") or 0)
+
+            # Resume timed countdown if previously paused due to quota unlock
+            if policy.limitPausedToday:
+                policy.limitPausedToday = False
+
+            effective_delta = int(delta)
+            if active_sec > prev_limit * 60 or used_min > prev_limit:
+                over_mins = max(used_min, (active_sec + 59) // 60) - prev_limit
+                effective_delta = max(effective_delta, over_mins + int(delta))
+
+            policy.bonusMinutes += effective_delta
+            policy.dailyLimitMinutes = compute_effective_daily_limit(policy)
+            policy.entertainmentRemaining += int(delta)
             below_limit = (
                 active_sec < policy.dailyLimitMinutes * 60
                 and used_min < policy.dailyLimitMinutes
@@ -850,17 +883,34 @@ class AgentLocalStore:
                 else int(state.get("grace_remaining_seconds") or 0)
             )
             policy.quotaLocked = bool(next_quota_locked)
+            rem_sec = 0 if next_quota_locked else max(0, policy.dailyLimitMinutes * 60 - active_sec)
+            next_warn = compute_warning_level(
+                rem_sec,
+                next_grace,
+                bool(next_quota_locked),
+                bool(policy.limitPausedToday) or bool(state.get("locked_by_parent")) or bool(state.get("schedule_locked")),
+            )
+            rem_mins_after = rem_sec // 60
+            try:
+                warned_list = [
+                    w for w in json.loads(state.get("warned_levels_json") or "[]")
+                    if int(w) < rem_mins_after
+                ]
+            except Exception:
+                warned_list = []
             self._conn.execute(
                 """
                 UPDATE agent_state
                 SET entertainment_remaining = ?, quota_locked = ?, grace_remaining_seconds = ?,
-                    policy_json = ?, updated_at = ?
+                    active_warning_level = ?, warned_levels_json = ?, policy_json = ?, updated_at = ?
                 WHERE id = 1
                 """,
                 (
                     policy.entertainmentRemaining,
                     next_quota_locked,
                     next_grace,
+                    next_warn,
+                    json.dumps(warned_list),
                     policy.model_dump_json(),
                     utc_iso(),
                 ),
@@ -1087,6 +1137,8 @@ class AgentLocalStore:
             next_active_seconds = prev_active_seconds
             if counting_active and prev_grace_remaining <= 0:
                 next_active_seconds = prev_active_seconds + int(elapsed_seconds)
+                if prev_active_seconds <= limit_seconds < next_active_seconds:
+                    next_active_seconds = limit_seconds
                 if effective_category:
                     prev_cat_sec = int(cat_seconds.get(str(effective_category), 0) or 0)
                     cat_seconds[str(effective_category)] = prev_cat_sec + int(
@@ -1476,6 +1528,166 @@ class AgentLocalStore:
             )
             self._conn.commit()
             return updated
+
+    def merge_discovered_apps(
+        self, discovered: list[dict[str, Any]], *, max_apps: int = 80
+    ) -> list[AppRuleSchema]:
+        """
+        Merges real installed/running OS apps into local policy.apps:
+        - Preserves any Parent-configured or blocked rules (matching by id, sha256, or executableName).
+        - Enriches matched rules with real executablePaths, sha256Hashes, verification, and runningNow.
+        - Removes untouched sample seed placeholders once real OS apps are present.
+        """
+        if not discovered:
+            return self.get_policy().apps
+
+        with self._lock:
+            policy = self.get_policy()
+            existing_rules = list(policy.apps)
+
+            def _is_untouched_seed(rule: AppRuleSchema) -> bool:
+                if rule.source != "seed":
+                    return False
+                if rule.blockReason is not None:
+                    return False
+                if rule.enabled:
+                    return True
+                # Default seed app-chat starts disabled in DEFAULT_APPS_TEMPLATE
+                return rule.id == "app-chat" and "C:\\Apps\\Chat\\chat.exe" in rule.verification
+
+            by_id: dict[str, AppRuleSchema] = {r.id: r for r in existing_rules}
+            matched_rule_ids: set[str] = set()
+            next_rules: list[AppRuleSchema] = []
+
+            def _find_match(item: dict[str, Any]) -> AppRuleSchema | None:
+                app_id = str(item.get("appId") or "").strip()
+                if app_id and app_id in by_id:
+                    return by_id[app_id]
+                sha = str(item.get("sha256") or "").strip().lower()
+                if sha:
+                    for r in existing_rules:
+                        if sha in [h.lower() for h in r.sha256Hashes]:
+                            return r
+                exe_name = str(item.get("executableName") or "").strip().lower()
+                if exe_name:
+                    for r in existing_rules:
+                        if exe_name in [e.lower() for e in r.executableNames]:
+                            return r
+                return None
+
+            def _build_verification(exe_path: str | None, exe_name: str, sha: str | None) -> str:
+                base = exe_path or exe_name
+                if sha:
+                    return f"{base} · SHA-256: {sha[:12]}..."
+                return base
+
+            for item in discovered:
+                exe_name = str(item.get("executableName") or "").strip().lower()
+                if not exe_name:
+                    continue
+                exe_path = str(item.get("executablePath") or "").strip() or None
+                sha = str(item.get("sha256") or "").strip().lower() or None
+                is_running = bool(item.get("running"))
+                display_name = str(item.get("name") or "").strip() or exe_name
+                matched = _find_match(item)
+
+                if matched is not None and matched.id not in matched_rule_ids:
+                    matched_rule_ids.add(matched.id)
+                    exes = list(dict.fromkeys([*matched.executableNames, exe_name]))
+                    hashes = list(
+                        dict.fromkeys(
+                            [h.lower() for h in matched.sha256Hashes]
+                            + ([sha] if sha else [])
+                        )
+                    )
+                    paths = list(
+                        dict.fromkeys(
+                            ([exe_path] if exe_path else [])
+                            + [p for p in matched.executablePaths if p]
+                        )
+                    )
+                    was_seed = matched.source == "seed"
+                    next_name = display_name if was_seed else matched.name
+                    next_cat = item.get("category") if was_seed else matched.category
+                    next_icon = item.get("iconType") if was_seed else matched.iconType
+                    next_source = (
+                        "parent_custom"
+                        if matched.source == "parent_custom"
+                        else "os_discovery"
+                    )
+                    next_sched = (
+                        matched.blockDurationLabel or matched.scheduleText
+                        if not matched.enabled
+                        else (
+                            "Đang chạy trên máy trẻ"
+                            if is_running
+                            else "Đã cài trên máy trẻ"
+                        )
+                    )
+                    next_rules.append(
+                        matched.model_copy(
+                            update={
+                                "name": next_name,
+                                "category": next_cat,
+                                "iconType": next_icon,
+                                "executableNames": exes,
+                                "sha256Hashes": hashes,
+                                "executablePaths": paths,
+                                "verification": _build_verification(exe_path, exe_name, sha),
+                                "scheduleText": next_sched,
+                                "source": next_source,
+                                "runningNow": is_running,
+                            }
+                        )
+                    )
+                else:
+                    app_id = str(item.get("appId") or "").strip() or f"app-{exe_name}"
+                    if app_id in matched_rule_ids:
+                        continue
+                    matched_rule_ids.add(app_id)
+                    next_rules.append(
+                        AppRuleSchema(
+                            id=app_id,
+                            name=display_name,
+                            verification=_build_verification(exe_path, exe_name, sha),
+                            category=item.get("category") or "Giải trí",
+                            scheduleText=(
+                                "Đang chạy trên máy trẻ"
+                                if is_running
+                                else "Đã cài trên máy trẻ"
+                            ),
+                            enabled=True,
+                            iconType=item.get("iconType") or "math",
+                            executableNames=[exe_name],
+                            sha256Hashes=[sha] if sha else [],
+                            executablePaths=[exe_path] if exe_path else [],
+                            source="os_discovery",
+                            runningNow=is_running,
+                        )
+                    )
+
+            # Keep non-placeholder existing rules (e.g. parent-blocked apps not currently running)
+            for existing in existing_rules:
+                if existing.id in matched_rule_ids:
+                    continue
+                if _is_untouched_seed(existing):
+                    continue
+                next_rules.append(existing.model_copy(update={"runningNow": False}))
+
+            next_rules.sort(
+                key=lambda r: (
+                    0 if r.runningNow else 1,
+                    0 if not r.enabled else 1,
+                    r.name.lower(),
+                )
+            )
+            policy.apps = next_rules[: max(1, int(max_apps))]
+            self._conn.execute(
+                "UPDATE agent_state SET policy_json = ?, updated_at = ? WHERE id = 1",
+                (policy.model_dump_json(), utc_iso()),
+            )
+            self._conn.commit()
+            return policy.apps
 
     def update_local_task_status(
         self, task_id: str, status: str, child_note: str | None = None

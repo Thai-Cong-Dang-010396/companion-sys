@@ -73,6 +73,8 @@ export interface AppRule {
   blockReason?: string | null;
   blockDurationLabel?: string | null;
   blockUntil?: string | null;
+  source?: string;
+  runningNow?: boolean;
 }
 
 export type WebCategoryId =
@@ -104,7 +106,7 @@ export interface ChildRequest {
 
 export interface RemoteCommandNotice {
   id: string;
-  type: 'break_15' | 'pause_today' | 'lock_now' | 'unlock';
+  type: 'break_15' | 'pause_today' | 'lock_now' | 'unlock' | 'add_minutes_15';
   title: string;
   message: string;
   sentAt: string;

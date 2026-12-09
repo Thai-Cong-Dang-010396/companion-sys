@@ -25,7 +25,11 @@ from ogk_agent.local_store import (
     compute_warning_level,
     is_schedule_slot_allowed,
 )
-from ogk_agent.process_monitor import build_agent_ui_projections, get_os_idle_seconds
+from ogk_agent.process_monitor import (
+    build_agent_ui_projections,
+    discover_installed_and_running_apps,
+    get_os_idle_seconds,
+)
 from ogk_agent.sync_worker import AgentSyncWorker, build_dns_policy_from_store
 from ogk_agent.system_enforcer import SystemDnsAndDohEnforcer
 from ogk_shared.domain_catalog import (
@@ -147,6 +151,14 @@ def create_agent_local_app(
     def get_agent_status() -> AgentStatusResponseSchema:
         grace = evaluate_offline_grace(local_store, cfg)
         policy = local_store.get_policy()
+        if not policy.apps or all(a.source == "seed" for a in policy.apps):
+            try:
+                discovered = discover_installed_and_running_apps()
+                if discovered:
+                    local_store.merge_discovered_apps(discovered)
+                    policy = local_store.get_policy()
+            except Exception:
+                pass
         state = local_store.get_state_row()
         now = utc_now()
         now_local = now.astimezone()
@@ -205,8 +217,11 @@ def create_agent_local_app(
             quota_locked,
             paused or locked_by_parent or schedule_locked,
         )
+        device_locked_now = locked_by_parent or quota_locked or schedule_locked
         allowed_categories, block_reasons = build_agent_ui_projections(
-            policy, fail_open_active=grace.fail_open_active
+            policy,
+            fail_open_active=grace.fail_open_active,
+            device_locked=device_locked_now,
         )
 
         weekdays = [
@@ -271,6 +286,7 @@ def create_agent_local_app(
             unsyncedRequestCount=len(local_store.list_unsynced_requests()),
             weekdayLimitMinutes=policy.weekdayLimitMinutes,
             weekendLimitMinutes=policy.weekendLimitMinutes,
+            lockedByParent=locked_by_parent,
             quotaLocked=quota_locked,
             activePolicyBullets=list(policy.activePolicyBullets),
             osEmergencyCallsAllowed=True,
@@ -288,7 +304,7 @@ def create_agent_local_app(
             activeCategory=state.get("active_category"),
             tasks=policy.tasks,
             blockedPopups=local_store.list_blocked_popups(),
-            dnsStats=DnsProxyStatsSchema.model_validate(proxy.get_stats()),
+            dnsStats=DnsProxyStatsSchema.model_validate(_stats_with_enforcement()),
             policySignature=str(getattr(policy, "policySignature", "") or ""),
             signatureValid=bool(state.get("policy_signature_valid", 1)),
             visibleIndicatorActive=bool(cfg.require_visible_indicator),
@@ -598,22 +614,29 @@ def create_agent_local_app(
             "blockedPopups": [p.model_dump() for p in updated],
         }
 
+    def _stats_with_enforcement() -> dict[str, Any]:
+        stats = proxy.get_stats()
+        sys_enf = dict(stats.get("systemEnforcement") or {})
+        enforcer = SystemDnsAndDohEnforcer(cfg.resolved_db_path.parent)
+        live_info = enforcer.get_status()
+        if not sys_enf:
+            sys_enf = live_info
+        else:
+            sys_enf["backupPresent"] = live_info.get("backupPresent", False)
+            sys_enf["isElevated"] = live_info.get("isElevated", False)
+        sys_enf.setdefault("processKillEnabled", bool(cfg.enforce_process_kill))
+        sys_enf.setdefault("nativeBlockPopupEnabled", bool(cfg.native_block_popup))
+        sys_enf.setdefault("blockDohEndpoints", bool(cfg.block_doh_endpoints))
+        stats["systemEnforcement"] = sys_enf
+        return stats
+
     @app.get(
         "/api/v1/agent/dns/status",
         response_model=DnsProxyStatsSchema,
         dependencies=[Depends(require_loopback_and_local_token)],
     )
     def get_agent_dns_status() -> DnsProxyStatsSchema:
-        stats = proxy.get_stats()
-        if not stats.get("systemEnforcement"):
-            enforcer = SystemDnsAndDohEnforcer(cfg.resolved_db_path.parent)
-            stats["systemEnforcement"] = {
-                **enforcer.get_status(),
-                "processKillEnabled": bool(cfg.enforce_process_kill),
-                "nativeBlockPopupEnabled": bool(cfg.native_block_popup),
-                "blockDohEndpoints": bool(cfg.block_doh_endpoints),
-            }
-        return DnsProxyStatsSchema.model_validate(stats)
+        return DnsProxyStatsSchema.model_validate(_stats_with_enforcement())
 
     @app.post(
         "/api/v1/agent/enforcement/apply",
@@ -624,6 +647,7 @@ def create_agent_local_app(
         res = enforcer.apply(
             dns_port=proxy.bound_port or cfg.dns_port,
             dns_proxy_running=proxy.running,
+            ipv6_proxy_listening=proxy.ipv6_listening,
         )
         merged = {
             **res,
@@ -691,6 +715,24 @@ def create_agent_local_app(
             ],
             "ageDefaults": AGE_TIER_WEB_DEFAULTS,
             "entries": DOMAIN_CLASSIFICATION_TABLE,
+        }
+
+    @app.post(
+        "/api/v1/agent/apps/rescan",
+        dependencies=[Depends(require_loopback_and_local_token)],
+    )
+    async def rescan_agent_apps() -> dict[str, Any]:
+        discovered = await worker.refresh_discovered_apps(force=True)
+        try:
+            await worker.send_heartbeat_once()
+        except Exception:
+            pass
+        status_obj = get_agent_status()
+        return {
+            "ok": True,
+            "discoveredCount": len(discovered),
+            "apps": [a.model_dump() for a in status_obj.apps],
+            "status": status_obj.model_dump(),
         }
 
     @app.post(
