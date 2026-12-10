@@ -45,6 +45,7 @@ from ogk_agent.system_enforcer import (  # noqa: E402
 )
 from ogk_shared.binary_hash import (  # noqa: E402
     compute_file_sha256,
+    is_os_or_system_application,
     is_protected_process,
     match_executable_against_rules,
     normalize_sha256_list,
@@ -69,8 +70,14 @@ from ogk_shared.domain_catalog import (  # noqa: E402
 
 
 class _FakeProcess:
-    def __init__(self, pid: int, name: str, exe: str | None) -> None:
-        self.info = {"pid": pid, "name": name, "exe": exe}
+    def __init__(
+        self,
+        pid: int,
+        name: str,
+        exe: str | None,
+        cmdline: list[str] | None = None,
+    ) -> None:
+        self.info = {"pid": pid, "name": name, "exe": exe, "cmdline": cmdline or []}
         self.terminated = False
         self.killed = False
 
@@ -178,6 +185,52 @@ class TestSha256AppControlAndDialog(unittest.TestCase):
         self.assertEqual(match.rule_id, "app-discord")
         self.assertEqual(match.matched_by, "process_name")
         self.assertEqual(match.process_name, "discord")
+
+    def test_os_and_system_applications_are_excluded_from_discovery(self) -> None:
+        # Built-in OS tools, drivers, runtimes & system paths must be ignored
+        os_cases = [
+            ("notepad.exe", r"C:\Windows\System32\notepad.exe", "Notepad / Ghi chú", "Microsoft Windows", ""),
+            ("calc.exe", r"C:\Windows\System32\calc.exe", "Calculator", "Microsoft", ""),
+            ("mspaint.exe", r"C:\Windows\System32\mspaint.exe", "Paint", "Microsoft", ""),
+            ("regedit.exe", r"C:\Windows\regedit.exe", "Registry Editor", "Microsoft", ""),
+            ("msedgewebview2.exe", r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe", "Microsoft Edge WebView2 Runtime", "Microsoft Corporation", ""),
+            ("vc_redist.x64.exe", r"C:\Temp\vc_redist.x64.exe", "Microsoft Visual C++ 2015-2022 Redistributable", "Microsoft Corporation", ""),
+            ("gnome-control-center", "/usr/bin/gnome-control-center", "Settings", "", "GNOME;GTK;Settings;System;"),
+            ("Terminal", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", "Terminal", "Apple", ""),
+        ]
+        for exe, path, name, pub, cats in os_cases:
+            self.assertTrue(
+                is_os_or_system_application(
+                    exe_name=exe,
+                    exe_path=path,
+                    display_name=name,
+                    publisher=pub,
+                    desktop_categories=cats,
+                ),
+                f"Expected OS app to be excluded: {exe} ({path})",
+            )
+
+        # Real user-installed applications across all 4 categories must be kept
+        user_cases = [
+            ("chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe", "Google Chrome", "Google LLC", ""),
+            ("msedge.exe", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "Microsoft Edge", "Microsoft Corporation", ""),
+            ("Code.exe", r"C:\Users\An\AppData\Local\Programs\Microsoft VS Code\Code.exe", "Visual Studio Code", "Microsoft Corporation", ""),
+            ("GeoGebra.exe", r"C:\Program Files\GeoGebra\GeoGebra.exe", "GeoGebra Classic", "GeoGebra", ""),
+            ("Zalo.exe", r"C:\Users\An\AppData\Local\Programs\Zalo\Zalo.exe", "Zalo", "VNG", ""),
+            ("RobloxPlayerBeta.exe", r"C:\Users\An\AppData\Local\Roblox\Versions\RobloxPlayerBeta.exe", "Roblox Player", "Roblox", ""),
+            ("anki", "/usr/bin/anki", "Anki Flashcards", "", "Education;"),
+        ]
+        for exe, path, name, pub, cats in user_cases:
+            self.assertFalse(
+                is_os_or_system_application(
+                    exe_name=exe,
+                    exe_path=path,
+                    display_name=name,
+                    publisher=pub,
+                    desktop_categories=cats,
+                ),
+                f"Expected user app to be discovered: {exe} ({path})",
+            )
 
     def test_system_dns_enforcer_reports_status_safely(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -502,6 +555,62 @@ class TestLocalDnsProxyWireProtocol(unittest.IsolatedAsyncioTestCase):
             await proxy.stop()
             self.assertFalse(proxy.running)
 
+    async def test_localhost_resolves_locally_even_when_locked_or_upstream_offline(self) -> None:
+        async def _failing_upstream(_raw_packet: bytes, _qname: str, _qtype: int) -> bytes:
+            raise RuntimeError("Upstream DNS must NOT be called for localhost loopback")
+
+        proxy = LocalDnsProxyServer(
+            host="127.0.0.1",
+            port=0,
+            policy_provider=lambda: DnsPolicyConfig(
+                age_tier="9-11",
+                safe_search_enabled=True,
+                device_locked=True,
+                device_lock_reason="Máy đang khóa cứng.",
+            ),
+            upstream_resolver=_failing_upstream,
+        )
+        await proxy.start()
+        port = int(proxy.bound_port or 0)
+        try:
+            loop = asyncio.get_running_loop()
+
+            async def _udp_q(domain: str, qtype: int) -> dict:
+                pkt = build_dns_query_packet(domain, qtype=qtype, tx_id=0x6060)
+
+                def _send() -> bytes:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    sock.settimeout(2.0)
+                    try:
+                        sock.sendto(pkt, ("127.0.0.1", port))
+                        data, _ = sock.recvfrom(4096)
+                        return data
+                    finally:
+                        sock.close()
+
+                raw = await loop.run_in_executor(None, _send)
+                return parse_dns_response_summary(raw)
+
+            res_a = await _udp_q("localhost", DNS_TYPE_A)
+            self.assertEqual(res_a["rcode"], RCODE_NOERROR)
+            self.assertEqual(res_a["answers"][0]["type"], "A")
+            self.assertEqual(res_a["answers"][0]["value"], "127.0.0.1")
+
+            res_aaaa = await _udp_q("localhost", DNS_TYPE_AAAA)
+            self.assertEqual(res_aaaa["rcode"], RCODE_NOERROR)
+            self.assertEqual(res_aaaa["answers"][0]["type"], "AAAA")
+            self.assertEqual(res_aaaa["answers"][0]["value"], "::1")
+
+            res_sub = await _udp_q("app.localhost", DNS_TYPE_A)
+            self.assertEqual(res_sub["rcode"], RCODE_NOERROR)
+            self.assertEqual(res_sub["answers"][0]["value"], "127.0.0.1")
+
+            # External domains remain blocked under device_locked=True
+            res_ext = await _udp_q("www.google.com", DNS_TYPE_A)
+            self.assertEqual(res_ext["rcode"], RCODE_NXDOMAIN)
+        finally:
+            await proxy.stop()
+
 
 class TestSystemDnsAndDohEnforcer(unittest.TestCase):
     def test_sanitize_and_windows_scripts_cover_ipv4_ipv6_and_doh_browsers(self) -> None:
@@ -729,11 +838,12 @@ class TestHydratedSha256RenameDetection(unittest.TestCase):
             )
 
             running_game = _FakeProcess(5510, "minecraft.exe", str(game_bin))
+            running_no_exe = _FakeProcess(5511, "zalo.exe", None)
             running_daemon = _FakeProcess(100, "svchost.exe", str(noisy_bin))
 
             items = discover_installed_and_running_apps(
                 extra_search_dirs=[root],
-                process_iter_fn=lambda _attrs: [running_game, running_daemon],
+                process_iter_fn=lambda _attrs: [running_game, running_no_exe, running_daemon],
             )
             by_exe = {item["executableName"]: item for item in items}
 
@@ -752,6 +862,11 @@ class TestHydratedSha256RenameDetection(unittest.TestCase):
                 by_exe["minecraft.exe"]["sha256"],
                 hashlib.sha256(game_bytes).hexdigest().lower(),
             )
+
+            # Process with exe=None (e.g. elevated/protected handle) must still appear as running=True
+            self.assertIn("zalo.exe", by_exe)
+            self.assertTrue(by_exe["zalo.exe"]["running"])
+            self.assertEqual(by_exe["zalo.exe"]["source"], "running_process")
 
             self.assertIn("anki", by_exe)
             self.assertEqual(by_exe["anki"]["name"], "Anki Flashcards")
@@ -793,6 +908,49 @@ class TestStrictDeviceLockdownCore(unittest.TestCase):
         self.assertIsNotNone(custom_match)
         assert custom_match is not None
         self.assertEqual(custom_match.matched_by, "device_lock")
+
+        # Browsers stay runnable under device_locked=True so localhost:3000 lock UI remains accessible
+        self.assertIsNone(
+            match_executable_against_rules(
+                process_name="chrome.exe",
+                executable_path="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                sha256_hex=None,
+                app_rules=rules,
+                device_locked=True,
+            )
+        )
+
+        # Disabled browser actively hosting localhost:3000 must stay protected; unrelated disabled browser is blocked
+        disabled_browser_rules = [
+            {
+                "id": "app-browser-disabled",
+                "name": "Trình duyệt",
+                "category": "Trình duyệt",
+                "enabled": False,
+                "executableNames": ["chrome.exe", "firefox.exe"],
+                "sha256Hashes": [],
+            }
+        ]
+        self.assertIsNone(
+            match_executable_against_rules(
+                process_name="chrome.exe",
+                executable_path=None,
+                sha256_hex=None,
+                app_rules=disabled_browser_rules,
+                device_locked=False,
+                protected_browser_names={"chrome.exe"},
+            )
+        )
+        self.assertIsNotNone(
+            match_executable_against_rules(
+                process_name="firefox.exe",
+                executable_path=None,
+                sha256_hex=None,
+                app_rules=disabled_browser_rules,
+                device_locked=False,
+                protected_browser_names={"chrome.exe"},
+            )
+        )
 
         # OS shell, emergency dialers, and OGK-Agent itself are ALWAYS exempt
         for safe_proc in ("explorer.exe", "EmergencyDialer.exe", "ogk_agent.exe"):
@@ -893,7 +1051,9 @@ class TestStrictDeviceLockdown(unittest.TestCase):
             )
 
             p_study = _FakeProcess(2001, "GeoGebra.exe", str(study_bin))
-            p_browser = _FakeProcess(2002, "chrome.exe", str(browser_bin))
+            p_browser = _FakeProcess(
+                2002, "chrome.exe", str(browser_bin), cmdline=["chrome.exe", "http://localhost:3000"]
+            )
             p_custom = _FakeProcess(2003, "random_tool.exe", str(custom_bin))
             p_explorer = _FakeProcess(2004, "explorer.exe", str(explorer_bin))
             p_emergency = _FakeProcess(2005, "EmergencyDialer.exe", str(emergency_bin))
@@ -915,15 +1075,188 @@ class TestStrictDeviceLockdown(unittest.TestCase):
             )
 
             self.assertTrue(p_study.terminated)
-            self.assertTrue(p_browser.terminated)
+            self.assertFalse(p_browser.terminated)
             self.assertTrue(p_custom.terminated)
             self.assertFalse(p_explorer.terminated)
             self.assertFalse(p_emergency.terminated)
             self.assertFalse(p_agent.terminated)
-            self.assertEqual(set(report.terminated_pids), {2001, 2002, 2003})
+            self.assertEqual(set(report.terminated_pids), {2001, 2003})
             self.assertTrue(
                 all(evt["matchedBy"] == "device_lock" for evt in report.matched_events)
             )
+
+    def test_disabled_browser_hosting_localhost_3000_is_not_killed(self) -> None:
+        from ogk_agent.process_monitor import scan_and_enforce_processes
+        from ogk_shared.schemas import AgeTierId, AppRuleSchema, PolicyBundleSchema, utc_iso
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chrome_bin = root / "chrome.exe"
+            chrome_bin.write_bytes(b"CHROME-LOCAL-UI-HOST")
+            firefox_bin = root / "firefox.exe"
+            firefox_bin.write_bytes(b"FIREFOX-SECONDARY")
+
+            policy = PolicyBundleSchema(
+                deviceId="pc-browser-protect",
+                policyVersion=1,
+                childName="An",
+                childAge=10,
+                deviceName="PC-Test",
+                consentDate="03/12/2026",
+                ageTier=AgeTierId.AGE_9_11,
+                dailyLimitMinutes=90,
+                bonusMinutes=0,
+                entertainmentRemaining=30,
+                limitPausedToday=False,
+                lockedByParent=False,
+                safeSearchEnabled=True,
+                apps=[
+                    AppRuleSchema(
+                        id="app-browser-disabled",
+                        name="Trình duyệt",
+                        verification="SHA-256",
+                        category="Trình duyệt",
+                        scheduleText="Khóa trình duyệt",
+                        enabled=False,
+                        iconType="browser",
+                        executableNames=["chrome.exe", "firefox.exe"],
+                        sha256Hashes=[],
+                    )
+                ],
+                webCategories=[],
+                updatedAt=utc_iso(),
+            )
+
+            p_chrome_ui = _FakeProcess(
+                3001, "chrome.exe", str(chrome_bin), cmdline=["chrome.exe", "http://localhost:3000"]
+            )
+            p_firefox_other = _FakeProcess(
+                3002, "firefox.exe", str(firefox_bin), cmdline=["firefox.exe", "https://example.com"]
+            )
+
+            report = scan_and_enforce_processes(
+                policy,
+                enforce_strict=True,
+                allow_kill=True,
+                device_locked=False,
+                process_iter_fn=lambda _attrs: [p_chrome_ui, p_firefox_other],
+            )
+            self.assertFalse(p_chrome_ui.terminated)
+            self.assertTrue(p_firefox_other.terminated)
+            self.assertEqual(report.terminated_pids, [3002])
+
+    def test_discovery_excludes_os_apps_and_blocks_show_reason_only_on_launch(self) -> None:
+        from ogk_agent.local_store import AgentLocalStore
+        from ogk_agent.process_monitor import (
+            build_agent_ui_projections,
+            discover_installed_and_running_apps,
+        )
+        from ogk_shared.schemas import (
+            AgeTierId,
+            AppRuleSchema,
+            BlockedProcessPopupSchema,
+            PolicyBundleSchema,
+            utc_iso,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create genuine user apps + OS built-in tools in temp dir
+            for fname in ("notepad.exe", "calc.exe", "mspaint.exe", "chrome.exe", "roblox.exe", "zalo.exe"):
+                p = root / fname
+                p.write_bytes(f"BIN-{fname}".encode("utf-8") * 8)
+                p.chmod(0o755)
+
+            discovered = discover_installed_and_running_apps(
+                extra_search_dirs=[root],
+                process_iter_fn=lambda _attrs: [],
+            )
+            by_exe = {d["executableName"]: d for d in discovered}
+            self.assertNotIn("notepad.exe", by_exe)
+            self.assertNotIn("calc.exe", by_exe)
+            self.assertNotIn("mspaint.exe", by_exe)
+            self.assertIn("chrome.exe", by_exe)
+            self.assertEqual(by_exe["chrome.exe"]["category"], "Trình duyệt")
+            self.assertIn("roblox.exe", by_exe)
+            self.assertEqual(by_exe["roblox.exe"]["category"], "Game")
+            self.assertIn("zalo.exe", by_exe)
+            self.assertEqual(by_exe["zalo.exe"]["category"], "Giải trí")
+
+            # Disabled individual app must NOT emit proactive blockReasons before launch
+            policy = PolicyBundleSchema(
+                deviceId="pc-popup-once",
+                policyVersion=1,
+                childName="An",
+                childAge=10,
+                deviceName="PC-Test",
+                consentDate="03/12/2026",
+                ageTier=AgeTierId.AGE_9_11,
+                dailyLimitMinutes=90,
+                bonusMinutes=0,
+                entertainmentRemaining=30,
+                limitPausedToday=False,
+                lockedByParent=False,
+                safeSearchEnabled=True,
+                apps=[
+                    AppRuleSchema(
+                        id="os-roblox-1",
+                        name="Roblox",
+                        verification="SHA-256",
+                        category="Học tập",  # parent-customized category
+                        scheduleText="Đang khóa",
+                        enabled=False,
+                        iconType="math",
+                        executableNames=["roblox.exe"],
+                        sha256Hashes=[],
+                        blockReason="Chỉ chơi sau khi làm xong bài tập Toán.",
+                        source="parent_custom",
+                    )
+                ],
+                webCategories=[],
+                updatedAt=utc_iso(),
+            )
+            _, reasons = build_agent_ui_projections(policy, fail_open_active=False)
+            app_reason = next((r for r in reasons if r.kind == "app"), None)
+            self.assertIsNotNone(app_reason)
+            self.assertEqual(app_reason.reason, "Chỉ chơi sau khi làm xong bài tập Toán.")
+
+            store = AgentLocalStore(root / "agent.db")
+            store.save_policy(policy, signature_valid=True)
+
+            # Parent custom category must survive subsequent OS app rescan merge
+            merged = store.merge_discovered_apps(discovered)
+            roblox_rule = next(r for r in merged if r.id == "os-roblox-1")
+            self.assertEqual(roblox_rule.category, "Học tập")
+            self.assertEqual(roblox_rule.source, "parent_custom")
+
+            # Launch 1 (PID 7001): recorded once -> ack -> same PID ignored -> heartbeat/sync/discovery keep acked -> Launch 2 (PID 7002) pops up once again
+            p1 = BlockedProcessPopupSchema(
+                id="pop-1",
+                appId="os-roblox-1",
+                appName="Roblox",
+                processName="roblox.exe",
+                matchedBy="process_name",
+                pid=7001,
+                reason="Chỉ chơi sau khi làm xong bài tập Toán.",
+                occurredAt=utc_iso(),
+                terminated=True,
+                acknowledged=False,
+            )
+            self.assertTrue(store.record_blocked_popup(p1))
+            # Duplicate unacked launch suppressed
+            self.assertFalse(store.record_blocked_popup(p1.model_copy(update={"id": "pop-1b"})))
+            store.acknowledge_blocked_popup("pop-1")
+            self.assertEqual([p for p in store.list_blocked_popups() if not p.acknowledged], [])
+
+            # 60s heartbeat / policy sync & OS app discovery must NEVER re-open dismissed popups
+            store.save_policy(policy.model_copy(update={"policyVersion": 6}), signature_valid=True)
+            store.merge_discovered_apps(discovered)
+            self.assertEqual([p for p in store.list_blocked_popups() if not p.acknowledged], [])
+
+            # Same PID lingering ignored after ack
+            self.assertFalse(store.record_blocked_popup(p1.model_copy(update={"id": "pop-1c"})))
+            # Fresh launch (new PID 7002) displays reason once again
+            self.assertTrue(store.record_blocked_popup(p1.model_copy(update={"id": "pop-2", "pid": 7002})))
 
 
 if __name__ == "__main__":

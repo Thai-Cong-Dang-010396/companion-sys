@@ -14,6 +14,7 @@ from ogk_shared.activity_events import (
     extract_second_level_domain,
     normalize_activity_subject,
 )
+from ogk_shared.binary_hash import is_os_or_system_application
 from ogk_shared.crypto_utils import (
     decrypt_sensitive_field,
     encrypt_sensitive_field,
@@ -582,6 +583,27 @@ class AgentLocalStore:
                 report_json = sync_obj.model_dump_json()
 
             next_child_id = bundle.childId or str(state.get("child_id") or "")
+            enabled_app_ids = {a.id for a in bundle.apps if a.enabled}
+            next_popups_json = state.get("blocked_popups_json") or "[]"
+            if enabled_app_ids:
+                try:
+                    raw_popups = json.loads(next_popups_json)
+                    if isinstance(raw_popups, list):
+                        pop_changed = False
+                        for pop_item in raw_popups:
+                            if (
+                                isinstance(pop_item, dict)
+                                and not pop_item.get("acknowledged")
+                                and pop_item.get("appId") in enabled_app_ids
+                                and pop_item.get("matchedBy") != "device_lock"
+                            ):
+                                pop_item["acknowledged"] = True
+                                pop_changed = True
+                        if pop_changed:
+                            next_popups_json = json.dumps(raw_popups, ensure_ascii=False)
+                except Exception:
+                    pass
+
             self._conn.execute(
                 """
                 UPDATE agent_state
@@ -589,7 +611,7 @@ class AgentLocalStore:
                     used_minutes_today = ?, active_seconds_today = ?, usage_date = ?, usage_reset_seq = ?,
                     entertainment_remaining = ?, locked_by_parent = ?, quota_locked = ?,
                     schedule_locked = ?, grace_remaining_seconds = ?, active_warning_level = ?,
-                    category_seconds_json = ?, policy_json = ?, report_sync_json = ?,
+                    category_seconds_json = ?, blocked_popups_json = ?, policy_json = ?, report_sync_json = ?,
                     pending_consent_ack = ?, updated_at = ?
                 WHERE id = 1
                 """,
@@ -609,6 +631,7 @@ class AgentLocalStore:
                     next_grace_remaining,
                     next_warning_level,
                     json.dumps(cat_seconds, ensure_ascii=False),
+                    next_popups_json,
                     bundle.model_dump_json(),
                     report_json,
                     next_pending_ack,
@@ -1498,12 +1521,17 @@ class AgentLocalStore:
     def record_blocked_popup(self, popup: BlockedProcessPopupSchema) -> bool:
         with self._lock:
             current = self.list_blocked_popups()
-            # Deduplicate active unacknowledged popup for same app + process name
+            # Deduplicate active unacknowledged popup for the same appId,
+            # and ignore lingering duplicate events from an already-acknowledged PID.
             for existing in current:
+                if not existing.acknowledged and existing.appId == popup.appId:
+                    return False
                 if (
-                    not existing.acknowledged
+                    existing.acknowledged
                     and existing.appId == popup.appId
-                    and existing.processName.lower() == popup.processName.lower()
+                    and existing.pid is not None
+                    and popup.pid is not None
+                    and existing.pid == popup.pid
                 ):
                     return False
             next_list = [popup, *current][:15]
@@ -1517,9 +1545,10 @@ class AgentLocalStore:
     def acknowledge_blocked_popup(self, popup_id: str) -> list[BlockedProcessPopupSchema]:
         with self._lock:
             current = self.list_blocked_popups()
+            target_app_id = next((p.appId for p in current if p.id == popup_id), None)
             updated: list[BlockedProcessPopupSchema] = []
             for p in current:
-                if p.id == popup_id:
+                if p.id == popup_id or (target_app_id and p.appId == target_app_id and not p.acknowledged):
                     p.acknowledged = True
                 updated.append(p)
             self._conn.execute(
@@ -1593,20 +1622,32 @@ class AgentLocalStore:
 
                 if matched is not None and matched.id not in matched_rule_ids:
                     matched_rule_ids.add(matched.id)
-                    exes = list(dict.fromkeys([*matched.executableNames, exe_name]))
-                    hashes = list(
-                        dict.fromkeys(
-                            [h.lower() for h in matched.sha256Hashes]
-                            + ([sha] if sha else [])
-                        )
-                    )
-                    paths = list(
-                        dict.fromkeys(
-                            ([exe_path] if exe_path else [])
-                            + [p for p in matched.executablePaths if p]
-                        )
-                    )
                     was_seed = matched.source == "seed"
+                    exes = (
+                        [exe_name]
+                        if was_seed
+                        else list(dict.fromkeys([*matched.executableNames, exe_name]))
+                    )
+                    hashes = (
+                        ([sha] if sha else [])
+                        if was_seed
+                        else list(
+                            dict.fromkeys(
+                                [h.lower() for h in matched.sha256Hashes]
+                                + ([sha] if sha else [])
+                            )
+                        )
+                    )
+                    paths = (
+                        ([exe_path] if exe_path else [])
+                        if was_seed
+                        else list(
+                            dict.fromkeys(
+                                ([exe_path] if exe_path else [])
+                                + [p for p in matched.executablePaths if p]
+                            )
+                        )
+                    )
                     next_name = display_name if was_seed else matched.name
                     next_cat = item.get("category") if was_seed else matched.category
                     next_icon = item.get("iconType") if was_seed else matched.iconType
@@ -1666,11 +1707,26 @@ class AgentLocalStore:
                         )
                     )
 
-            # Keep non-placeholder existing rules (e.g. parent-blocked apps not currently running)
+            # Keep non-placeholder existing rules (e.g. parent-blocked apps not currently running),
+            # but prune stale OS built-in rules previously saved under os_discovery.
             for existing in existing_rules:
                 if existing.id in matched_rule_ids:
                     continue
                 if _is_untouched_seed(existing):
+                    continue
+                first_exe = existing.executableNames[0] if existing.executableNames else ""
+                first_path = existing.executablePaths[0] if existing.executablePaths else None
+                if (
+                    existing.source == "os_discovery"
+                    and existing.enabled
+                    and existing.blockReason is None
+                    and first_exe
+                    and is_os_or_system_application(
+                        exe_name=first_exe,
+                        exe_path=first_path,
+                        display_name=existing.name,
+                    )
+                ):
                     continue
                 next_rules.append(existing.model_copy(update={"runningNow": False}))
 

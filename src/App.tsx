@@ -550,6 +550,34 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [mode, isParentAuthenticated, isMockMode, client, applySnapshot]);
 
+  // While viewing an online real device that still has seed placeholders, poll lightly
+  // so newly discovered OS apps from the child's machine appear automatically.
+  const hasSeedApps = apps.some((a) => a.source === 'seed');
+  useEffect(() => {
+    if (
+      mode !== 'parent' ||
+      !isParentAuthenticated ||
+      isMockMode ||
+      !config.deviceId ||
+      !deviceInfo.online ||
+      !hasSeedApps
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void syncParentState();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [
+    mode,
+    isParentAuthenticated,
+    isMockMode,
+    config.deviceId,
+    deviceInfo.online,
+    hasSeedApps,
+    syncParentState,
+  ]);
+
   const activeAgeProfile =
     ageProfiles.find((p) => p.id === selectedAgeTier) ??
     ageProfiles[1] ??
@@ -574,6 +602,7 @@ export default function App() {
     id: string,
     options?: {
       enabled?: boolean;
+      category?: AppCategory;
       reason?: string;
       durationLabel?: string;
       durationMinutes?: number;
@@ -589,16 +618,45 @@ export default function App() {
         : target
         ? !target.enabled
         : true;
+    const categoryIconMap: Record<AppCategory, AppRule['iconType']> = {
+      'Học tập': 'math',
+      'Trình duyệt': 'browser',
+      'Giải trí': 'video',
+      Game: 'game',
+    };
+    const isCategoryChange = Boolean(
+      options?.category && target && options.category !== target.category
+    );
 
     setApps((prev) =>
       prev.map((app) => {
         if (app.id !== id) return app;
+        const nextCategory = options?.category ?? app.category;
+        const catChanged =
+          options?.category !== undefined && options.category !== app.category;
+        const nextIcon = catChanged ? categoryIconMap[nextCategory] : app.iconType;
+        const nextSource = catChanged
+          ? ('parent_custom' as const)
+          : app.source === 'seed'
+          ? ('parent_custom' as const)
+          : app.source;
         const nextExe = options?.executableNames ?? app.executableNames;
         const nextHashes = options?.sha256Hashes ?? app.sha256Hashes;
+        const categoryOnlyEdit =
+          options?.category !== undefined &&
+          nextEnabled === app.enabled &&
+          options.reason === undefined &&
+          options.durationLabel === undefined &&
+          options.durationMinutes === undefined &&
+          options.executableNames === undefined &&
+          options.sha256Hashes === undefined;
         if (nextEnabled) {
           return {
             ...app,
             enabled: true,
+            category: nextCategory,
+            iconType: nextIcon,
+            source: nextSource,
             executableNames: nextExe,
             sha256Hashes: nextHashes,
             blockReason: null,
@@ -606,9 +664,20 @@ export default function App() {
             blockUntil: null,
           };
         }
+        if (categoryOnlyEdit) {
+          return {
+            ...app,
+            category: nextCategory,
+            iconType: nextIcon,
+            source: nextSource,
+          };
+        }
         return {
           ...app,
           enabled: false,
+          category: nextCategory,
+          iconType: nextIcon,
+          source: nextSource,
           executableNames: nextExe,
           sha256Hashes: nextHashes,
           blockReason:
@@ -629,7 +698,9 @@ export default function App() {
       setApps(updated);
       client.parent.getAuditLogs().then(setAuditLogs).catch(() => {});
       showActionSuccess(
-        `Đã ${nextEnabled ? 'cho phép' : 'chặn'} “${target?.name ?? 'ứng dụng'}”.`
+        isCategoryChange
+          ? `Đã chuyển nhóm “${target?.name ?? 'ứng dụng'}” sang ${options?.category}.`
+          : `Đã ${nextEnabled ? 'cho phép' : 'chặn'} “${target?.name ?? 'ứng dụng'}”.`
       );
     } catch (err) {
       if (!isMockMode && config.serverUrl) {
@@ -656,6 +727,14 @@ export default function App() {
       showActionSuccess(
         'Đã gửi lệnh quét lại ứng dụng thực tế trên máy trẻ. Danh sách sẽ tự động cập nhật sau vài giây.'
       );
+      if (!isMockMode && config.serverUrl) {
+        window.setTimeout(() => {
+          void syncParentState();
+        }, 2500);
+        window.setTimeout(() => {
+          void syncParentState();
+        }, 5500);
+      }
     } catch (err) {
       if (!handleParentUnauthorized(err)) {
         showActionError(

@@ -748,40 +748,40 @@ export function ChildAgent({
               </div>
             </div>
 
-            {/* Non-Silent Blocked Process Explanation Card (Triggered when ProcessMonitor terminates a blocked / renamed exe) */}
+            {/* Non-Silent Blocked Process Explanation Modal (Shown strictly once when child opens a disabled app) */}
             {(() => {
-              const activePopup = (status?.blockedPopups ?? []).find(
-                (p) => !p.acknowledged
-              );
+              const activePopup =
+                !isDeviceLocked && !activeModal
+                  ? (status?.blockedPopups ?? []).find((p) => !p.acknowledged)
+                  : undefined;
               if (!activePopup) return null;
               return (
                 <div
+                  className="fixed inset-0 z-50 bg-[#102A43]/50 backdrop-blur-[2px] flex items-center justify-center p-4"
                   role="alertdialog"
+                  aria-modal="true"
                   aria-labelledby="child-blocked-proc-title"
-                  className="rounded-2xl bg-gradient-to-br from-[#FFF1F2] to-[#FFFFFF] border-2 border-[#E11D48] p-5 space-y-3 shadow-md"
                 >
-                  <div className="flex items-start justify-between gap-3">
+                  <div className="w-full max-w-lg rounded-2xl bg-gradient-to-br from-[#FFF1F2] to-[#FFFFFF] border-2 border-[#E11D48] p-5 space-y-4 shadow-2xl">
                     <div className="flex items-start gap-3">
                       <div className="w-10 h-10 rounded-xl bg-[#E11D48] text-white flex items-center justify-center shrink-0 mt-0.5 shadow-xs">
                         <ShieldAlert className="w-5 h-5" />
                       </div>
-                      <div className="space-y-1">
+                      <div className="space-y-1.5 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2 py-0.5 rounded-md bg-[#FFE4E6] text-[#9F1239] text-[11px] font-bold uppercase tracking-wide">
-                            {activePopup.matchedBy === 'device_lock'
-                              ? 'Đã đóng khi máy đang khóa (Không im lặng)'
-                              : 'Đã đóng ứng dụng bị chặn (Không im lặng)'}
+                            Ứng dụng chưa được mở lúc này
                           </span>
                           {activePopup.matchedBy === 'sha256' && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EEF2FF] border border-[#C7D2FE] text-[#3730A3] text-[11px] font-bold">
                               <Fingerprint className="w-3 h-3" />
-                              <span>Đối chiếu mã băm SHA-256 (chống đổi tên)</span>
+                              <span>Nhận diện theo mã SHA-256</span>
                             </span>
                           )}
                         </div>
                         <h3
                           id="child-blocked-proc-title"
-                          className="font-display font-bold text-[16.5px] text-[#881337]"
+                          className="font-display font-bold text-[17px] text-[#881337]"
                         >
                           {activePopup.appName} đã tạm dừng mở
                         </h3>
@@ -796,44 +796,39 @@ export function ChildAgent({
                             Tiến trình: {activePopup.processName}
                             {activePopup.pid ? ` (PID ${activePopup.pid})` : ''}
                           </span>
-                          {activePopup.matchedSha256 && (
-                            <span
-                              title={activePopup.matchedSha256}
-                              className="px-2 py-0.5 rounded bg-white border border-[#E2E8F0]"
-                            >
-                              SHA-256: {activePopup.matchedSha256.slice(0, 14)}…
-                            </span>
-                          )}
                           {activePopup.durationLabel && (
                             <span className="px-2 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] font-sans font-semibold">
                               ⏱ {activePopup.durationLabel}
                             </span>
                           )}
                         </div>
+                        <p className="text-[12px] text-[#64748B] pt-0.5">
+                          Thông báo này chỉ hiển thị một lần cho lần mở vừa rồi. Sau khi đóng, lý do sẽ chỉ hiện lại nếu con mở lại ứng dụng này.
+                        </p>
                       </div>
                     </div>
-                  </div>
 
-                  <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-[#FECDD3]/60">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await acknowledgeBlockPopup(activePopup.id);
-                        openUnblockModal(activePopup.appName, 'app');
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-[#F0FDFA] border border-[#CBD5E1] text-[#0F766E] text-[13px] font-semibold cursor-pointer"
-                    >
-                      <span aria-hidden="true">✋</span>
-                      <span>Xin bố mẹ mở ứng dụng</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => acknowledgeBlockPopup(activePopup.id)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#BE123C] hover:bg-[#9F1239] text-white text-[13px] font-semibold cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Con đã hiểu (Đóng thông báo)</span>
-                    </button>
+                    <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-[#FECDD3]/60">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await acknowledgeBlockPopup(activePopup.id);
+                          openUnblockModal(activePopup.appName, 'app');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-[#F0FDFA] border border-[#CBD5E1] text-[#0F766E] text-[13px] font-semibold cursor-pointer"
+                      >
+                        <span aria-hidden="true">✋</span>
+                        <span>Xin bố mẹ mở ứng dụng</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void acknowledgeBlockPopup(activePopup.id)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#BE123C] hover:bg-[#9F1239] text-white text-[13px] font-semibold cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Con đã hiểu (Đóng thông báo)</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
@@ -1569,7 +1564,7 @@ export function ChildAgent({
               </div>
             )}
 
-            {/* App / Web Block Reasons + Request Unblock */}
+            {/* App & Web Block Reasons + Request Unblock */}
             {status && (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">

@@ -6,6 +6,7 @@ import platform
 import plistlib
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import uuid
@@ -18,6 +19,8 @@ import psutil
 from ogk_shared.binary_hash import (
     PROTECTED_SYSTEM_EXECUTABLES,
     compute_file_sha256,
+    is_browser_executable,
+    is_os_or_system_application,
     is_protected_process,
     match_executable_against_rules,
 )
@@ -97,6 +100,7 @@ _BROWSER_TOKENS = (
     "safari",
     "arc",
     "torbrowser",
+    "zenbrowser",
 )
 _GAME_TOKENS = (
     "roblox",
@@ -107,15 +111,35 @@ _GAME_TOKENS = (
     "league",
     "riot",
     "genshin",
+    "honkai",
     "pubg",
     "fortnite",
     "bluestacks",
     "nox",
     "ldplayer",
+    "gameloop",
+    "memu",
     "game",
     "puzzle",
     "garena",
     "unity",
+    "tlauncher",
+    "curseforge",
+    "amongus",
+    "brawlhalla",
+    "stardew",
+    "terraria",
+    "ubisoft",
+    "eaapp",
+    "battle.net",
+)
+_STUDY_MEETING_TOKENS = (
+    "zoom",
+    "teams",
+    "ms-teams",
+    "classin",
+    "voov",
+    "google meet",
 )
 _CHAT_TOKENS = (
     "discord",
@@ -126,8 +150,6 @@ _CHAT_TOKENS = (
     "viber",
     "skype",
     "slack",
-    "teams",
-    "zoom",
 )
 _VIDEO_TOKENS = (
     "vlc",
@@ -137,34 +159,62 @@ _VIDEO_TOKENS = (
     "mpc-hc",
     "mpv",
     "obs",
+    "capcut",
+    "premiere",
+    "davinci",
+    "audacity",
     "kodi",
     "itunes",
     "totem",
     "netflix",
     "tiktok",
+    "twitch",
+    "bilibili",
 )
 _STUDY_TOKENS = (
-    "notepad",
-    "word",
     "winword",
+    "microsoft word",
     "excel",
     "powerpnt",
+    "powerpoint",
     "onenote",
     "libreoffice",
     "soffice",
+    "wps",
     "geogebra",
     "anki",
     "scratch",
-    "code",
+    "code.exe",
+    "visual studio code",
     "vscode",
     "pycharm",
-    "calc",
-    "mspaint",
+    "intellij",
+    "idea64",
+    "webstorm",
+    "clion",
+    "sublime",
+    "matlab",
+    "octave",
+    "rstudio",
+    "autocad",
+    "blender",
+    "figma",
+    "canva",
+    "notion",
+    "obsidian",
+    "zotero",
+    "mendeley",
     "acrobat",
     "foxit",
     "sumatrapdf",
+    "duolingo",
+    "quizlet",
+    "vioedu",
+    "olm",
     "math",
     "study",
+    "unikey",
+    "evkey",
 )
 
 
@@ -186,34 +236,38 @@ def classify_discovered_app(
         return "Trình duyệt", "browser"
     if any(tok in hay for tok in _GAME_TOKENS) or "game;" in hay or ";game" in hay:
         return "Game", "game"
-    if any(tok in hay for tok in ("zoom", "teams")):
+    if any(tok in hay for tok in _STUDY_MEETING_TOKENS):
         return "Học tập", "chat"
-    if any(tok in hay for tok in _CHAT_TOKENS):
+    if any(tok in hay for tok in _STUDY_TOKENS) or any(
+        cat in hay for cat in ("education", "office", "science", "development")
+    ):
+        return "Học tập", "math"
+    if any(tok in hay for tok in _CHAT_TOKENS) or "instantmessaging" in hay:
         return "Giải trí", "chat"
     if any(tok in hay for tok in _VIDEO_TOKENS) or "audio" in hay or "video" in hay:
         return "Giải trí", "video"
-    if any(tok in hay for tok in _STUDY_TOKENS) or "education" in hay or "office" in hay:
-        return "Học tập", "math"
-    return "Giải trí", "math"
+    return "Giải trí", "video"
 
 
-def _is_noisy_executable(exe_name: str, display_name: str = "") -> bool:
+def _is_noisy_executable(
+    exe_name: str,
+    display_name: str = "",
+    exe_path: str | None = None,
+    publisher: str = "",
+    desktop_categories: str = "",
+) -> bool:
     lower = (exe_name or "").strip().lower()
     if not lower:
         return True
-    if lower in PROTECTED_SYSTEM_EXECUTABLES or lower in _NOISY_EXECUTABLES:
+    if lower in _NOISY_EXECUTABLES:
         return True
-    if is_protected_process(lower) or is_protected_executable(lower):
-        return True
-    if any(
-        bad in lower
-        for bad in ("unins", "setup", "installer", "redist", "vcredist", "crashreport", "helper")
-    ):
-        return True
-    d_low = (display_name or "").lower()
-    if any(bad in d_low for bad in ("redistributable", "runtime", "sdk", "driver")):
-        return True
-    return False
+    return is_os_or_system_application(
+        exe_name=lower,
+        exe_path=exe_path,
+        display_name=display_name,
+        publisher=publisher,
+        desktop_categories=desktop_categories,
+    )
 
 
 def _clean_windows_exe_spec(raw: str | None) -> Path | None:
@@ -245,21 +299,34 @@ def _pick_exe_from_install_dir(install_dir: str | None, display_name: str) -> Pa
     root = Path(os.path.expandvars(str(install_dir).strip().strip('"')))
     if not root.is_dir():
         return None
+    exes: list[Path] = []
     try:
-        exes = [
-            p
-            for p in root.iterdir()
-            if p.is_file()
-            and p.suffix.lower() == ".exe"
-            and not _is_noisy_executable(p.name, display_name)
-        ]
+        for p in root.iterdir():
+            if (
+                p.is_file()
+                and p.suffix.lower() == ".exe"
+                and not _is_noisy_executable(p.name, display_name)
+            ):
+                exes.append(p)
+        if not exes:
+            # Depth-2 search for Electron/Squirrel or bin/ subfolders (e.g. app-1.x\Discord.exe)
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                for p in child.iterdir():
+                    if (
+                        p.is_file()
+                        and p.suffix.lower() == ".exe"
+                        and not _is_noisy_executable(p.name, display_name)
+                    ):
+                        exes.append(p)
     except OSError:
         return None
     if not exes:
         return None
     norm_disp = re.sub(r"[^a-z0-9]", "", display_name.lower())
     for p in exes:
-        if norm_disp and norm_disp[:6] in re.sub(r"[^a-z0-9]", "", p.stem.lower()):
+        if norm_disp and norm_disp[:5] in re.sub(r"[^a-z0-9]", "", p.stem.lower()):
             return p
     return sorted(exes, key=lambda x: x.name.lower())[0]
 
@@ -313,7 +380,12 @@ def _scan_windows_installed_apps() -> list[dict[str, Any]]:
                             )
                             if not exe_file:
                                 continue
-                            if _is_noisy_executable(exe_file.name, display_name):
+                            if _is_noisy_executable(
+                                exe_file.name,
+                                display_name,
+                                exe_path=str(exe_file),
+                                publisher=publisher,
+                            ):
                                 continue
                             discovered.append(
                                 {
@@ -345,7 +417,9 @@ def _scan_windows_installed_apps() -> list[dict[str, Any]]:
                         with winreg.OpenKey(root_key, exe_key_name) as app_key:
                             raw_path, _ = winreg.QueryValueEx(app_key, "")
                             exe_file = _clean_windows_exe_spec(str(raw_path or ""))
-                            if not exe_file or _is_noisy_executable(exe_file.name):
+                            if not exe_file or _is_noisy_executable(
+                                exe_file.name, exe_path=str(exe_file)
+                            ):
                                 continue
                             friendly = exe_file.stem.replace("_", " ").replace("-", " ").title()
                             discovered.append(
@@ -364,26 +438,113 @@ def _scan_windows_installed_apps() -> list[dict[str, Any]]:
         except OSError:
             continue
 
-    # Ensure standard Windows built-in GUI tools (Notepad, Paint, Calc) appear if present on disk
-    win_dir = Path(os.environ.get("SystemRoot") or r"C:\Windows")
-    for builtin_exe, friendly in (
-        ("notepad.exe", "Notepad / Ghi chú"),
-        ("mspaint.exe", "Paint"),
-        ("calc.exe", "Calculator"),
+    # Scan Windows Start Menu & Desktop .lnk shortcuts (catches Zalo, Chrome, Edge, VS Code, Discord, Roblox, Steam, etc.)
+    shortcut_roots: list[Path] = []
+    for env_key, sub in (
+        ("ProgramData", r"Microsoft\Windows\Start Menu\Programs"),
+        ("APPDATA", r"Microsoft\Windows\Start Menu\Programs"),
+        ("PUBLIC", "Desktop"),
+        ("USERPROFILE", "Desktop"),
     ):
-        p = win_dir / "System32" / builtin_exe
-        if p.is_file():
-            discovered.append(
-                {
-                    "name": friendly,
-                    "executableName": builtin_exe,
-                    "executablePath": str(p),
-                    "publisher": "Microsoft Windows",
-                    "version": "",
-                    "source": "os_apps",
-                    "desktopCategories": "Office;",
-                }
+        base_dir = os.environ.get(env_key)
+        if base_dir:
+            candidate = Path(base_dir) / sub
+            if candidate.is_dir():
+                shortcut_roots.append(candidate)
+    if shortcut_roots:
+        try:
+            roots_ps = ", ".join(
+                "'" + str(p).replace("'", "''") + "'" for p in shortcut_roots
             )
+            ps_script = (
+                "$ws = New-Object -ComObject WScript.Shell; "
+                f"$dirs = @({roots_ps}); "
+                "foreach ($d in $dirs) { "
+                "  Get-ChildItem -Path $d -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { "
+                "    try { "
+                "      $s = $ws.CreateShortcut($_.FullName); "
+                "      if ($s.TargetPath -and $s.TargetPath.ToLower().EndsWith('.exe')) { "
+                "        Write-Output ($_.BaseName + '|' + $s.TargetPath + '|' + $_.FullName) "
+                "      } "
+                "    } catch {} "
+                "  } "
+                "}"
+            )
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=4.5,
+                check=False,
+                creationflags=creation_flags,
+            )
+            if res.returncode == 0 and res.stdout:
+                os_shortcut_folders = (
+                    "\\windows accessories\\",
+                    "\\windows administrative tools\\",
+                    "\\windows system\\",
+                    "\\windows ease of access\\",
+                    "\\windows powershell\\",
+                    "\\administrative tools\\",
+                    "\\accessibility\\",
+                    "\\maintenance\\",
+                )
+                for line in res.stdout.splitlines():
+                    if "|" not in line:
+                        continue
+                    parts = line.split("|", 2)
+                    disp = parts[0].strip()
+                    target = parts[1].strip() if len(parts) > 1 else ""
+                    lnk_full = (parts[2].strip().lower() if len(parts) > 2 else "").replace("/", "\\")
+                    if lnk_full and any(folder in lnk_full for folder in os_shortcut_folders):
+                        continue
+                    target_path = _clean_windows_exe_spec(target)
+                    if not target_path or _is_noisy_executable(
+                        target_path.name, disp, exe_path=str(target_path)
+                    ):
+                        continue
+                    discovered.append(
+                        {
+                            "name": (disp or target_path.stem)[:100],
+                            "executableName": target_path.name.lower(),
+                            "executablePath": str(target_path),
+                            "publisher": "",
+                            "version": "",
+                            "source": "windows_shortcut",
+                            "desktopCategories": "",
+                        }
+                    )
+        except Exception:
+            pass
+
+    # Scan per-user %LOCALAPPDATA%\Programs folders (VS Code, Telegram, Zalo, etc.)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        programs_dir = Path(local_app) / "Programs"
+        if programs_dir.is_dir():
+            try:
+                for app_dir in sorted(programs_dir.iterdir()):
+                    if not app_dir.is_dir():
+                        continue
+                    picked = _pick_exe_from_install_dir(str(app_dir), app_dir.name)
+                    if picked and not _is_noisy_executable(
+                        picked.name, app_dir.name, exe_path=str(picked)
+                    ):
+                        discovered.append(
+                            {
+                                "name": app_dir.name[:100],
+                                "executableName": picked.name.lower(),
+                                "executablePath": str(picked),
+                                "publisher": "",
+                                "version": "",
+                                "source": "windows_local_programs",
+                                "desktopCategories": "",
+                            }
+                        )
+            except OSError:
+                pass
+
     return discovered
 
 
@@ -406,7 +567,9 @@ def _scan_posix_installed_apps(extra_search_dirs: list[Path] | tuple[Path, ...] 
                 if not exec_name:
                     continue
                 exe_path = app_bundle / "Contents" / "MacOS" / exec_name
-                if not exe_path.is_file() or _is_noisy_executable(exe_path.name, disp_name):
+                if not exe_path.is_file() or _is_noisy_executable(
+                    exe_path.name, disp_name, exe_path=str(exe_path)
+                ):
                     continue
                 discovered.append(
                     {
@@ -466,7 +629,12 @@ def _scan_posix_installed_apps(extra_search_dirs: list[Path] | tuple[Path, ...] 
                 continue
             token = exec_cmd.split()[0].strip('"').strip("'")
             resolved = Path(token) if Path(token).is_file() else (Path(shutil.which(token)) if shutil.which(token) else None)
-            if not resolved or not resolved.is_file() or _is_noisy_executable(resolved.name, name):
+            if not resolved or not resolved.is_file() or _is_noisy_executable(
+                resolved.name,
+                name,
+                exe_path=str(resolved),
+                desktop_categories=categories,
+            ):
                 continue
             discovered.append(
                 {
@@ -486,7 +654,7 @@ def discover_installed_and_running_apps(
     *,
     extra_search_dirs: list[Path] | tuple[Path, ...] | None = None,
     process_iter_fn: Callable[[list[str]], Any] | None = None,
-    max_apps: int = 60,
+    max_apps: int = 80,
 ) -> list[dict[str, Any]]:
     """
     Scans the child's REAL operating system for installed applications and running user
@@ -498,7 +666,13 @@ def discover_installed_and_running_apps(
     def _upsert(raw: dict[str, Any], *, is_running: bool = False) -> None:
         exe_name = str(raw.get("executableName") or "").strip().lower()
         exe_path = str(raw.get("executablePath") or "").strip() or None
-        if not exe_name or _is_noisy_executable(exe_name, str(raw.get("name") or "")):
+        if not exe_name or _is_noisy_executable(
+            exe_name,
+            str(raw.get("name") or ""),
+            exe_path=exe_path,
+            publisher=str(raw.get("publisher") or ""),
+            desktop_categories=str(raw.get("desktopCategories") or ""),
+        ):
             return
         sha_hex = compute_file_sha256(exe_path) if exe_path else None
         key = (exe_path.lower() if exe_path else exe_name)
@@ -512,7 +686,13 @@ def discover_installed_and_running_apps(
                 existing["publisher"] = raw["publisher"]
             if raw.get("version") and not existing.get("version"):
                 existing["version"] = raw["version"]
-            if raw.get("source") in ("windows_registry", "linux_desktop", "macos_applications") and existing.get("source") == "running_process":
+            if raw.get("source") in (
+                "windows_registry",
+                "windows_shortcut",
+                "windows_local_programs",
+                "linux_desktop",
+                "macos_applications",
+            ) and existing.get("source") == "running_process":
                 existing["name"] = raw["name"]
                 existing["source"] = raw["source"]
             return
@@ -572,28 +752,49 @@ def discover_installed_and_running_apps(
         except OSError:
             continue
 
+    installed_by_name = {
+        entry["executableName"]: entry for entry in by_exe_key.values()
+    }
+
     # Merge currently running processes on the child's machine
     iterator = process_iter_fn or psutil.process_iter
     try:
         for proc in iterator(["pid", "name", "exe"]):
             info = getattr(proc, "info", {}) or {}
             pname = str(info.get("name") or "").strip()
-            exe_path = str(info.get("exe") or "").strip() or None
-            if not pname or not exe_path:
-                continue
-            exe_file = Path(exe_path)
-            if not exe_file.is_file():
-                continue
-            if _is_noisy_executable(pname):
+            if not pname or _is_noisy_executable(pname):
                 continue
             # Avoid indexing Python interpreter running OGK-Agent itself
             if pname.lower().startswith("python") and os.getpid() == info.get("pid"):
                 continue
+
+            raw_exe = str(info.get("exe") or "").strip() or None
+            if _is_noisy_executable(pname, exe_path=raw_exe):
+                continue
+            exe_file: Path | None = Path(raw_exe) if raw_exe else None
+            if exe_file is not None and not exe_file.is_file():
+                exe_file = None
+            if exe_file is None:
+                # Fallback: match against already-discovered installed app path or standard OS locations
+                known = installed_by_name.get(pname.lower())
+                if known and known.get("executablePath"):
+                    cand = Path(str(known["executablePath"]))
+                    if cand.is_file():
+                        exe_file = cand
+                if exe_file is None:
+                    for cand in _candidate_executable_paths(pname, extra_search_dirs):
+                        if cand.is_file():
+                            exe_file = cand
+                            break
+            if exe_file is not None and _is_noisy_executable(pname, exe_path=str(exe_file)):
+                continue
+
+            stem_base = exe_file.stem if exe_file is not None else Path(pname).stem
             _upsert(
                 {
-                    "name": exe_file.stem.replace("_", " ").replace("-", " ").title(),
+                    "name": stem_base.replace("_", " ").replace("-", " ").title(),
                     "executableName": pname.lower(),
-                    "executablePath": str(exe_file),
+                    "executablePath": str(exe_file) if exe_file is not None else None,
                     "publisher": "",
                     "version": "",
                     "source": "running_process",
@@ -616,8 +817,15 @@ def discover_installed_and_running_apps(
                 prev["running"] = True
             if not prev.get("sha256") and entry.get("sha256"):
                 prev["sha256"] = entry["sha256"]
-            if entry["source"] == "windows_registry" and prev["source"] != "windows_registry":
+            if not prev.get("executablePath") and entry.get("executablePath"):
+                prev["executablePath"] = entry["executablePath"]
+            if entry["source"] in ("windows_registry", "windows_shortcut") and prev["source"] not in (
+                "windows_registry",
+                "windows_shortcut",
+            ):
                 entry["running"] = prev["running"]
+                if not entry.get("sha256") and prev.get("sha256"):
+                    entry["sha256"] = prev["sha256"]
                 dedup_by_exe[exe_k] = entry
 
     items = list(dedup_by_exe.values())
@@ -855,6 +1063,66 @@ def hydrate_policy_executable_hashes(
     return policy.model_copy(update={"apps": hydrated_apps})
 
 
+_LOCAL_UI_PORTS: frozenset[int] = frozenset({3000, 5173, 17890})
+_LOOPBACK_ADDRS: frozenset[str] = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+def _detect_local_ui_browser_names(procs: list[Any]) -> set[str]:
+    """
+    Identifies browser executable names (e.g. chrome.exe, msedge.exe, firefox.exe)
+    that are currently hosting the local OGK UI (localhost:3000 / 127.0.0.1:17890),
+    so OGK-Agent NEVER kills the browser tab where the Child lock screen or Parent UI runs.
+    """
+    protected: set[str] = set()
+    for proc in procs:
+        info = getattr(proc, "info", {}) or {}
+        name = (info.get("name") or "").strip().lower()
+        if not name or not is_browser_executable(name):
+            continue
+
+        matched_local_ui = False
+        cmdline = info.get("cmdline")
+        if isinstance(cmdline, (list, tuple)):
+            joined = " ".join(str(part) for part in cmdline).lower()
+            if any(
+                token in joined
+                for token in (
+                    "localhost:3000",
+                    "127.0.0.1:3000",
+                    "localhost:5173",
+                    "127.0.0.1:5173",
+                    "127.0.0.1:17890",
+                    "localhost:17890",
+                )
+            ):
+                matched_local_ui = True
+
+        if not matched_local_ui:
+            conn_fn = getattr(proc, "net_connections", None) or getattr(proc, "connections", None)
+            if callable(conn_fn):
+                try:
+                    for conn in conn_fn(kind="inet") or ():
+                        for addr in (getattr(conn, "raddr", None), getattr(conn, "laddr", None)):
+                            if not addr:
+                                continue
+                            ip = getattr(addr, "ip", None)
+                            port = getattr(addr, "port", None)
+                            if ip is None and isinstance(addr, (tuple, list)) and len(addr) >= 2:
+                                ip, port = addr[0], addr[1]
+                            if str(ip or "").strip().lower() in _LOOPBACK_ADDRS and int(port or 0) in _LOCAL_UI_PORTS:
+                                matched_local_ui = True
+                                break
+                        if matched_local_ui:
+                            break
+                except Exception:
+                    pass
+
+        if matched_local_ui:
+            protected.add(name)
+            protected.add(name.removesuffix(".exe"))
+    return protected
+
+
 def scan_and_enforce_processes(
     policy: PolicyBundleSchema,
     *,
@@ -871,7 +1139,8 @@ def scan_and_enforce_processes(
     Renaming a blocked executable (e.g. `notepad.exe` -> `game.exe`) is still detected via
     binary SHA-256 fingerprint, terminated when `allow_kill=True`, and emits explicit
     non-silent explanation payloads for the Child explanation dialog.
-    When `device_locked=True` (quota/schedule/parent lock), all non-study apps are also enforced.
+    When `device_locked=True` (quota/schedule/parent lock), non-browser user apps are enforced
+    while browsers serving `http://localhost:3000` remain open so the child sees the lock UI.
     """
     effective_policy = (
         hydrate_policy_executable_hashes(policy, extra_search_dirs=extra_search_dirs)
@@ -895,7 +1164,14 @@ def scan_and_enforce_processes(
 
     iterator = process_iter_fn or psutil.process_iter
     try:
-        for proc in iterator(["pid", "name", "exe"]):
+        try:
+            procs = list(iterator(["pid", "name", "exe", "cmdline"]))
+        except Exception:
+            procs = list(iterator(["pid", "name", "exe"]))
+
+        protected_ui_browsers = _detect_local_ui_browser_names(procs)
+
+        for proc in procs:
             info = getattr(proc, "info", {}) or {}
             pid_val = info.get("pid")
             name = (info.get("name") or "").strip()
@@ -918,6 +1194,7 @@ def scan_and_enforce_processes(
                 app_rules=list(effective_policy.apps),
                 locked_categories=locked_cats,
                 device_locked=device_locked,
+                protected_browser_names=protected_ui_browsers,
             )
             if match is None:
                 continue
@@ -1035,8 +1312,8 @@ def build_agent_ui_projections(
         lock_reasons = [
             AgentBlockReasonSchema(
                 kind="app",
-                targetName="Toàn bộ ứng dụng người dùng",
-                reason="Thiết bị đang ở trạng thái Khóa cứng — mọi ứng dụng (bao gồm trình duyệt, giải trí, game, học tập) bị tạm dừng mở.",
+                targetName="Các ứng dụng người dùng",
+                reason="Thiết bị đang ở trạng thái Khóa — mọi ứng dụng giải trí, trò chơi, phần mềm cá nhân đều bị tạm đóng (trình duyệt chỉ giữ quyền truy cập localhost:3000 để xem trạng thái & Xin thêm giờ).",
                 durationLabel="Đang khóa thiết bị",
                 unlockHint="Chỉ giữ ngoại lệ gọi khẩn cấp 111, 112, 113, 114, 115. Con có thể bấm “Xin thêm giờ” gửi bố mẹ.",
             ),
@@ -1176,6 +1453,7 @@ def build_agent_ui_projections(
                     unlockHint="Con có thể bấm “Xin thêm giờ” hoặc xin mở ứng dụng kèm lý do.",
                 )
             )
+
     for cat in policy.webCategories:
         if is_protected_web_category(cat.id, cat.name):
             continue

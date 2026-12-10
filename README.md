@@ -10,7 +10,7 @@ Hệ thống kiểm soát máy tính cho trẻ theo triết lý **minh bạch & 
 
 > 📘 **Tài liệu chi tiết luồng Quản lý Thời gian Sử dụng (7 yêu cầu cốt lõi):** Xem [`README_SCREEN_TIME.md`](./README_SCREEN_TIME.md) để hiểu rõ luồng hoạt động của hạn mức ngày thường/cuối tuần, ma trận lịch tuần 7×48 (`≤5s`), đếm giờ thực loại bỏ idle `>5p`, cảnh báo `10/5/1p` + ân hạn `60s`, chống lùi đồng hồ `-3h`, ngân sách độc lập theo nhóm ứng dụng và cơ chế thưởng giờ theo nhiệm vụ.
 >
-> 🛡️ **Tài liệu chi tiết luồng Lọc & Kiểm soát Ứng dụng/Website theo Độ tuổi (5 yêu cầu cốt lõi):** Xem [`README_CONTENT_FILTERING.md`](./README_CONTENT_FILTERING.md) để hiểu rõ kiểm soát tiến trình theo tên + **mã băm SHA-256** (chống đổi tên tệp thực thi), cửa sổ giải thích không im lặng, **DNS Proxy cục bộ `127.0.0.1:53`**, bảng phân loại **6 nhóm (230 mục an toàn)** cho trẻ 6–11 tuổi, cưỡng chế **SafeSearch (`CNAME` + `A`)**, và bộ kiểm thử an toàn `50/20` tên miền (tuyệt đối không sử dụng tên miền người lớn).
+> 🛡️ **Tài liệu chi tiết luồng Lọc & Kiểm soát Ứng dụng/Website theo Độ tuổi (5 yêu cầu cốt lõi):** Xem [`README_CONTENT_FILTERING.md`](./README_CONTENT_FILTERING.md) để hiểu rõ kiểm soát tiến trình theo tên + **mã băm SHA-256** (chống đổi tên tệp thực thi), cửa sổ giải thích không im lặng, **DNS Proxy cục bộ `127.0.0.1:53`** (tự phân giải `localhost` nội bộ để giao diện `localhost:3000` luôn truy cập được), bảng phân loại **6 nhóm (251 mục an toàn)** cho trẻ 6–11 tuổi, cưỡng chế **SafeSearch (`CNAME` + `A`)**, và bộ kiểm thử an toàn `60` tên miền gợi ý / `50/20` tên miền (tuyệt đối không sử dụng tên miền người lớn).
 
 ---
 
@@ -32,9 +32,10 @@ Hệ thống kiểm soát máy tính cho trẻ theo triết lý **minh bạch & 
 |     Máy của Trẻ - UI (React)      | <-----------------------------------> |  OGK-Agent (Windows Service SYSTEM)|
 |  - Hiển thị giờ còn lại, lý do    |    Header: X-OGK-Local-Token          |  - pywin32 ServiceFramework        |
 |  - Nút "Xin thêm giờ"             |    (Loopback-only 127.0.0.1)          |  - SQLite WAL (ProgramData)        |
-+-----------------------------------+                                       |  - psutil process monitor          |
-                                                                            |  - Fail-open sau OFFLINE_GRACE_DAYS|
-                                                                            +------------------------------------+
+|  - Trình duyệt mở localhost:3000  |                                       |  - Quét app thật + psutil SHA-256  |
+|    luôn được giữ kể cả khi khóa   |    UDP/TCP 127.0.0.1:53               |  - DNS Proxy nội bộ + Chặn DoH     |
+|                                   | <===================================> |  - Fail-open sau OFFLINE_GRACE_DAYS|
++-----------------------------------+                                       +------------------------------------+
 ```
 
 ---
@@ -76,23 +77,22 @@ Hệ thống kiểm soát máy tính cho trẻ theo triết lý **minh bạch & 
    - `POST /api/v1/enrollment/refresh` với `{ "deviceId": "...", "refreshToken": "..." }`.
    - Token cũ bị thu hồi ngay sau khi cấp cặp token mới (chống replay).
 
-### B. Nhịp tim 60 giây (Heartbeat) & Đồng bộ Policy
+### B. Nhịp tim 60 giây (Heartbeat) & Đồng bộ Policy / Ứng dụng thật
 - Mỗi `60 giây` (`OGK_HEARTBEAT_INTERVAL_SEC=60`), Agent gọi:
   - `POST /api/v1/agent-sync/heartbeat` (`Authorization: Bearer <agent_access_token>`)
-  - Gửi kèm: `deviceId`, `status`, `usedMinutesToday`, `entertainmentRemaining`, `policyVersion`, `offlineBufferedCount`, `graceExpired`, `activeProcesses`.
-- Server trả về:
-  - `{ "serverTime": "...", "latestPolicyVersion": 5, "policyOutdated": true, "pendingCommands": [...] }`
-- Nếu `policyOutdated == true` (lệch `policy_version`), Agent lập tức gọi `GET /api/v1/agent-sync/policy` và cập nhật bộ nhớ đệm SQLite WAL cục bộ (`agent_cache.db`).
+  - Gửi kèm: `deviceId`, `status`, `usedMinutesToday`, `entertainmentRemaining`, `policyVersion`, `offlineBufferedCount`, `graceExpired`, `activeProcesses`, và `activeApps` (danh sách ứng dụng thật cài đặt/đang chạy trên máy trẻ kèm `executablePath` & `sha256`).
+- Server tự động hợp nhất `activeApps` thay thế các mục `seed` ban đầu, phát sự kiện `device:snapshot` lên Dashboard Phụ huynh, và trả về `{ "serverTime": "...", "latestPolicyVersion": 5, "policyOutdated": true, "pendingCommands": [...] }`.
+- Nếu `policyOutdated == true` (lệch `policy_version`), Agent lập tức gọi `GET /api/v1/agent-sync/policy`, kiểm chứng chữ ký HMAC-SHA256 và cập nhật SQLite WAL cục bộ (`agent_cache.db`).
 
 ### C. Lệnh khẩn qua WebSocket (`< 5s` + ACK)
 - Phụ huynh gửi lệnh qua `POST /api/v1/devices/{deviceId}/remote-commands` với `type`:
-  - Lệnh khẩn: `lock_now` (khóa ngay), `unlock` (mở khóa), `add_minutes_15` (cộng thêm 15 phút).
-  - Lệnh từ UI hiện có: `break_15` (cho nghỉ 15 phút), `pause_today` (tạm dừng giới hạn hôm nay), `lock_now`.
-- Server lưu lệnh vào DB, đẩy khung JSON `{"type": "emergency:command", "payload": ...}` ngay qua kênh WebSocket `/ws/agent/{deviceId}` tới Agent (mục tiêu độ trễ `< 5 giây`).
+  - Lệnh khẩn: `lock_now` (khóa ngay), `unlock` (mở khóa), `add_minutes_15` (cộng thêm `+15 phút`), `break_15` (cho nghỉ 15 phút), `pause_today` (tạm dừng giới hạn hôm nay), `wipe_child_data` (xóa sạch cache cục bộ), hoặc `rescan_apps` (ép quét lại ứng dụng thật).
+- Server lưu lệnh vào DB, đẩy khung JSON `{"type": "emergency:command", "payload": ...}` (hoặc `apps:rescan`) ngay qua kênh WebSocket `/ws/agent/{deviceId}` tới Agent (mục tiêu độ trễ `< 5 giây`).
 - Agent áp dụng tức thì vào SQLite cache (`locked_by_parent`, `bonusMinutes`, `active_notice_json`), phản hồi `{"type": "command:ack", ...}` về Server và Server đẩy `remote:command`, `command:ack`, `device:snapshot` lên WebSocket `/ws` của App Phụ huynh.
+- Khi `locked_by_parent=true` (hoặc khóa do hết giờ/ngoài khung giờ): Agent đóng ngay các ứng dụng người dùng ngoài trình duyệt, giữ nguyên trình duyệt để trẻ luôn mở được `http://localhost:3000` (xem màn hình khóa cứng + nút **Xin thêm giờ**), đồng thời `LocalDnsProxyServer` (`127.0.0.1:53`) tự phân giải `localhost`/`*.localhost` về `127.0.0.1`/`::1` và chặn mọi tên miền web bên ngoài trừ ngoại lệ an toàn (`*.edu.vn`, `tongdai111.vn`, v.v.).
 
 ### D. Chế độ ngoại tuyến & Idempotency
-- Khi mất mạng, Agent ghi từng sự kiện (`usage_tick`, `app_blocked`, `web_blocked`, `grace_fail_open`, `grace_recovered`) vào bảng SQLite `buffered_events` với `idempotency_key` duy nhất (`UNIQUE`).
+- Khi mất mạng, Agent ghi từng sự kiện (`usage_tick`, `app_blocked`, `web_blocked`, `grace_fail_open`, `grace_recovered`, `clock_tamper_detected`) vào bảng SQLite `buffered_events` với `idempotency_key` duy nhất (`UNIQUE`).
 - Khi có mạng trở lại, Agent gửi theo lô tới `POST /api/v1/agent-sync/events/batch`.
 - `OGK-Server` ràng buộc `UniqueConstraint("device_id", "idempotency_key")` trên bảng `usage_events`: nếu lô bị gửi trùng do rớt mạng giữa chừng, Server bỏ qua khóa trùng (`duplicateCount`), tuyệt đối **không cộng trùng thời gian sử dụng**.
 
@@ -102,18 +102,20 @@ Hệ thống kiểm soát máy tính cho trẻ theo triết lý **minh bạch & 
   - `GET /api/v1/agent/status` -> `AgentStatusResponse`
   - `GET /api/v1/agent/state` -> `OgkStateSnapshot`
   - `POST /api/v1/agent/requests` -> lưu cục bộ và chuyển lên `OGK-Server` (hoặc đệm khi mất mạng)
-  - `POST /api/v1/agent/notices/{noticeId}/ack` -> xác nhận đóng thông báo từ phụ huynh
+  - `POST /api/v1/agent/consent/ack`, `POST /api/v1/agent/tasks/{taskId}/complete`, `POST /api/v1/agent/notices/{noticeId}/ack`, `POST /api/v1/agent/block-popups/{popupId}/ack`
+  - `POST /api/v1/agent/apps/rescan` (quét lại app thật + đồng bộ heartbeat) & `POST /api/v1/agent/wipe` (xóa cache cục bộ)
+  - `GET /api/v1/agent/dns/status`, `POST /api/v1/agent/dns/test`, `POST /api/v1/agent/dns/benchmark`, `GET /api/v1/agent/domain-catalog`, `POST /api/v1/agent/enforcement/{apply|restore}`
 
 ### F. Bảng ánh xạ chức năng A–G trên giao diện React
 | Mã | Chức năng trên React UI | Endpoint Backend (`OGK-Server` / `OGK-Agent`) |
 |----|------------------------|-----------------------------------------------|
-| A  | Hồ sơ & Độ tuổi        | `PUT /api/v1/devices/{deviceId}/age-profile` |
-| B  | Ứng dụng × Khung giờ   | `PATCH /api/v1/devices/{deviceId}/apps/{appId}` |
-| C  | Thời gian máy          | `GET /api/v1/devices/{deviceId}/state`, `POST /api/v1/agent-sync/events/batch` |
-| D  | Lọc web & SafeSearch   | `PATCH /api/v1/devices/{deviceId}/web-categories/{categoryId}`, `PATCH .../safesearch` |
-| E  | Báo cáo tổng hợp       | `GET /api/v1/devices/{deviceId}/state` (`reports`, `weeklyUsage`) |
-| F  | Xin – Duyệt            | `POST /api/v1/agent/requests` -> `POST /api/v1/agent-sync/requests` -> `POST /api/v1/devices/{deviceId}/requests/{requestId}` |
-| G  | Điều khiển từ xa       | `POST /api/v1/devices/{deviceId}/remote-commands` + WSS `/ws/agent/{deviceId}` & `/ws` |
+| A  | Hồ sơ & Độ tuổi        | `PUT /api/v1/devices/{deviceId}/age-profile`, `PUT .../schedule-matrix` |
+| B  | Ứng dụng × Khung giờ   | `PATCH /api/v1/devices/{deviceId}/apps/{appId}`, `POST .../apps/rescan` |
+| C  | Thời gian máy          | `GET /api/v1/devices/{deviceId}/state`, `PUT .../category-budgets`, `POST /api/v1/agent-sync/events/batch` |
+| D  | Lọc web & SafeSearch   | `PATCH /api/v1/devices/{deviceId}/web-categories/{categoryId}`, `PATCH .../safesearch`, `POST .../dns/{test\|benchmark}` |
+| E  | Báo cáo tổng hợp       | `GET /api/v1/devices/{deviceId}/state` (`reports`, `weeklyUsage`), `GET .../audit-logs` |
+| F  | Xin – Duyệt & Nhiệm vụ | `POST /api/v1/agent/requests` -> `POST /api/v1/devices/{deviceId}/requests/{requestId}`, `POST/PATCH .../tasks` |
+| G  | Điều khiển từ xa       | `POST /api/v1/devices/{deviceId}/remote-commands` (`lock_now`, `unlock`, `add_minutes_15`, `break_15`, `pause_today`) + WSS `/ws/agent/{deviceId}` & `/ws` |
 
 ---
 
@@ -132,13 +134,19 @@ export type RemoteCommandType =
 
 export interface AgentStatusResponse {
   childName: string;
+  childAge?: number;
   deviceName: string;
   dateLabel: string;
   usedMinutesToday: number;
   dailyLimitMinutes: number;
   remainingMinutesToday: number;
+  remainingSecondsToday?: number | null;
   entertainmentRemaining: number;
   limitPausedToday: boolean;
+  lockedByParent?: boolean;
+  quotaLocked?: boolean;
+  scheduleLocked?: boolean;
+  graceRemainingSeconds?: number;
   profileTier: '6-8' | '9-11' | '12-14';
   profileLabel: string;
   serviceStatus: 'running' | 'paused' | 'locked' | 'offline';
@@ -155,13 +163,19 @@ export interface AgentStatusResponse {
     kind: 'app' | 'web';
     targetName: string;
     reason: string;
+    durationLabel?: string | null;
     unlockHint?: string;
   }>;
   apps: AppRule[];
   remoteNotice: RemoteCommandNotice | null;
+  blockedPopups?: BlockedProcessPopup[];
+  dnsStats?: DnsProxyStats | null;
   syncedAt: string;
-  // Metadata mở rộng từ backend (tùy chọn)
+  // Metadata toàn vẹn, ngoại tuyến & công khai
   policyVersion?: number;
+  policySignature?: string;
+  signatureValid?: boolean;
+  visibleIndicatorActive?: boolean;
   offlineGraceDays?: number;
   offlineGraceMode?: 'fail_open' | 'fail_closed';
   graceExpired?: boolean;
@@ -183,34 +197,32 @@ export interface AgentStatusResponse {
 ## 5. Danh sách các file Backend & Tài liệu đã tạo
 
 ### Backend Shared & OGK-Server (`/backend/`)
-- `backend/requirements.txt` & `backend/pyproject.toml` — Khai báo phụ thuộc Python 3.11+, FastAPI, Uvicorn, SQLAlchemy, PyJWT, psutil, pytest, pywin32 (Windows).
-- `backend/.env.example` — Mẫu biến môi trường (`OFFLINE_GRACE_DAYS=3`, `OFFLINE_GRACE_MODE=fail_open`, JWT, Local Token, SQLite WAL).
-- `backend/ogk_shared/schemas.py` — Toàn bộ Pydantic v2 schemas khớp Payload JSON với React UI và giao thức đồng bộ.
-- `backend/ogk_server/config.py` — Cấu hình `ServerSettings`.
-- `backend/ogk_server/database.py` — Kết nối SQLAlchemy + SQLite bật `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;`.
-- `backend/ogk_server/models.py` — ORM models (`ParentUser`, `EnrollmentCode`, `Device`, `DeviceRefreshToken`, `DeviceAppRule`, `DeviceWebCategory`, `ChildRequestModel`, `RemoteCommandModel`, `UsageEventModel` với unique constraint `idempotency_key`, `AuditLogModel`).
-- `backend/ogk_server/security.py` — Hash mật khẩu PBKDF2-SHA256, sinh mã ghép đôi 8 ký tự, cấp & xác thực JWT.
-- `backend/ogk_server/seed.py` — Khởi tạo dữ liệu mẫu (`phuhuynh@ogk.local`, thiết bị `pc-phong-hoc`) khớp với dữ liệu ban đầu trên React UI.
-- `backend/ogk_server/ws_hub.py` — Quản lý WebSocket `/ws` (Parent UI) và `/ws/agent/{device_id}` (đẩy lệnh khẩn `< 5s` + chờ ACK).
-- `backend/ogk_server/services.py` — Xử lý snapshot, policy bundle, áp dụng lệnh khẩn, audit log, và `ingest_telemetry_batch` chống trùng `idempotency_key`.
-- `backend/ogk_server/main.py` — Ứng dụng FastAPI `OGK-Server` đầy đủ REST + WebSocket.
+- `backend/requirements.txt` & `backend/pyproject.toml` — Khai báo phụ thuộc Python 3.11+, FastAPI, Uvicorn, SQLAlchemy, PyJWT, cryptography, passlib/argon2, psutil, pytest, pywin32 (Windows).
+- `backend/.env.example` — Mẫu biến môi trường (`OFFLINE_GRACE_DAYS=3`, `OFFLINE_GRACE_MODE=fail_open`, `OGK_RETENTION_DAYS=90`, JWT, Local Token, TLS, DNS proxy).
+- `backend/ogk_shared/schemas.py`, `activity_events.py`, `binary_hash.py`, `crypto_utils.py`, `domain_catalog.py`, `safety_policy.py` — Pydantic v2 schemas, lược đồ sự kiện 7 trường tối giản, kiểm tra SHA-256 + bảo vệ trình duyệt localhost, mã hóa AES-256-GCM / HMAC-SHA256, danh mục 251 tên miền an toàn & quy tắc miễn trừ an toàn trẻ em.
+- `backend/ogk_server/config.py`, `database.py`, `models.py`, `security.py`, `seed.py`, `ws_hub.py`, `services.py`, `dev_cert.py`, `main.py` — Máy chủ FastAPI + SQLite WAL + chứng chỉ HTTPS dev SAN tự động + hợp nhất ứng dụng thật từ Agent + WebSocket realtime `< 5s`.
 
-### OGK-Agent & Windows Service (`/backend/ogk_agent/`)
-- `backend/ogk_agent/config.py` — Cấu hình `AgentSettings` (`127.0.0.1`, `ProgramData\OGK-Agent`, `OFFLINE_GRACE_DAYS=3`).
-- `backend/ogk_agent/local_store.py` — Bộ nhớ đệm SQLite WAL cục bộ (`agent_state`, `buffered_events`, `local_requests`).
+### OGK-Agent, DNS Proxy & Windows Service (`/backend/ogk_agent/`)
+- `backend/ogk_agent/config.py` — Cấu hình `AgentSettings` (`127.0.0.1`, `ProgramData\OGK-Agent`, tự động tin cậy `backend/certs/cert.pem` cho loopback khi dev, `OFFLINE_GRACE_DAYS=3`).
+- `backend/ogk_agent/local_store.py` — Bộ nhớ đệm SQLite WAL cục bộ (`agent_state`, `buffered_events`, `local_requests`, `blocked_popups`, nâng cấp rule `seed` -> app thật).
 - `backend/ogk_agent/grace_policy.py` — Động cơ đánh giá `fail-open` sau `N = 3` ngày mất mạng + ghi nhận audit event.
-- `backend/ogk_agent/process_monitor.py` — Quét tiến trình chạy thật bằng `psutil`, sinh `device_fingerprint`, tạo projection cho Agent UI.
-- `backend/ogk_agent/sync_worker.py` — Vòng lặp ghép đôi, làm mới token, heartbeat 60s, tải `/policy` khi lệch version, batch sync idempotent, và lắng nghe WebSocket lệnh khẩn.
+- `backend/ogk_agent/dns_proxy.py` — Máy chủ DNS RFC 1035 cục bộ trên `127.0.0.1:53` (UDP/TCP), phân giải nội bộ `localhost`/`*.localhost`, chặn tên miền/tên miền con, cưỡng chế SafeSearch (`CNAME`+`A`) và chặn điểm cuối DoH.
+- `backend/ogk_agent/system_enforcer.py` — Sao lưu & chuyển DNS card mạng sang `127.0.0.1`, tắt DoH Chrome/Edge/Firefox bằng chính sách hệ thống và khôi phục nguyên trạng khi tắt/gỡ Agent.
+- `backend/ogk_agent/process_monitor.py` — Khám phá ứng dụng thật trên OS (Registry, App Paths, Start Menu/Desktop `.lnk`, `%LOCALAPPDATA%\Programs`, POSIX `.desktop`/`.app`, `psutil`), tính SHA-256 nhị phân, chấm dứt tiến trình vi phạm kèm hộp thoại giải thích, và bảo vệ trình duyệt đang mở `localhost:3000`.
+- `backend/ogk_agent/sync_worker.py` — Vòng lặp ghép đôi, làm mới token, heartbeat 60s, tải `/policy` khi lệch version, kiểm chứng HMAC-SHA256, batch sync idempotent, và lắng nghe WebSocket lệnh khẩn / `apps:rescan`.
 - `backend/ogk_agent/local_api.py` — Local HTTP API chỉ bind `127.0.0.1` xác thực `X-OGK-Local-Token`.
-- `backend/ogk_agent/windows_service.py` — Dịch vụ Windows `pywin32` chạy dưới tài khoản `SYSTEM` (`OGKAgentService`) và chế độ chạy trực tiếp `run-local`.
+- `backend/ogk_agent/windows_service.py` & `backend/scripts/{install,uninstall}_child_agent_windows.ps1` — Dịch vụ Windows `LocalSystem` (`OGKAgentService`), cài đặt ACL và chế độ chạy `run-local`.
 
 ### Kiểm thử tự động (`/backend/tests/`)
 - `backend/tests/conftest.py` — Fixture SQLite WAL tách biệt cho Server & Agent.
-- `backend/tests/test_enrollment.py` — Test mã ghép đôi 8 ký tự hợp lệ, hết hạn sau 10 phút (`410`), dùng lại bị chặn (`409`), và xoay vòng `refresh_token`.
+- `backend/tests/test_enrollment.py` — Test mã ghép đôi 8 ký tự, hết hạn 10 phút (`410`), chống dùng lại (`409`), và xoay vòng `refresh_token`.
 - `backend/tests/test_heartbeat_and_policy.py` — Test heartbeat 60s phát hiện lệch `policy_version`, tự gọi `GET /policy` và cập nhật SQLite WAL cache.
-- `backend/tests/test_websocket_commands.py` — Test lệnh khẩn `lock_now`, `unlock`, `add_minutes_15` qua WebSocket live `< 5s` kèm ACK và đẩy sự kiện về Parent UI.
-- `backend/tests/test_offline_idempotency_and_grace.py` — Test đệm sự kiện offline, batch sync trùng `idempotency_key` không cộng đúp, và cơ chế `fail-open` sau `N = 3` ngày + đồng bộ audit log khi có mạng lại.
-- `backend/tests/test_local_agent_api.py` — Test `127.0.0.1` + `X-OGK-Local-Token` (`401` khi thiếu/sai token, `200` khi hợp lệ) và lưu yêu cầu xin thêm giờ khi offline.
+- `backend/tests/test_websocket_commands.py` — Test lệnh khẩn `lock_now`, `unlock`, `add_minutes_15` qua WebSocket live `< 5s` kèm ACK.
+- `backend/tests/test_offline_idempotency_and_grace.py` — Test đệm sự kiện offline, batch sync trùng `idempotency_key` và `fail-open` sau `N = 3` ngày.
+- `backend/tests/test_local_agent_api.py` — Test `127.0.0.1` + `X-OGK-Local-Token` và gửi yêu cầu khi offline.
+- `backend/tests/test_app_and_dns_filtering.py` — Test SHA-256 chống đổi tên tệp thực thi, khám phá app thật trên OS, bảo vệ trình duyệt mở `localhost:3000`, DNS Proxy `localhost`/SafeSearch/DoH/`60` & `50/20` tên miền, và `SystemDnsAndDohEnforcer`.
+- `backend/tests/test_screen_time_management.py` — Test 7 yêu cầu thời gian sử dụng (T2–T6/T7–CN, lịch `7×48`, đếm thực loại idle `>5p`, cảnh báo + ân hạn 60s, chống lùi đồng hồ, ngân sách nhóm, thưởng nhiệm vụ).
+- `backend/tests/test_safety_invariants.py`, `test_security_privacy_audit.py`, `test_parent_auth.py`, `test_profile_consent_and_reports.py`, `test_agent_runtime_startup.py`, `test_dev_cert.py` — Test miễn trừ an toàn trẻ em, bảo mật 8 lớp / quyền riêng tư / HMAC / audit / xóa 90 ngày, đăng nhập & TOTP, báo cáo đồng bộ, khởi động Agent và cert SAN.
 
 ---
 

@@ -1,9 +1,9 @@
 # Kiến trúc & Luồng hoạt động — Lọc & Kiểm soát Ứng dụng / Website theo Độ tuổi (Chạy thật trên máy của trẻ)
 
-Tài liệu này mô tả chi tiết luồng thực thi thật trên máy của trẻ, cơ chế tắt DNS-over-HTTPS (DoH), đối chiếu mã băm `SHA-256`, chính sách mặc định cho trẻ **6–11 tuổi**, và **Bộ dữ liệu kiểm thử gợi ý (6 nhóm — 60 tên miền)** cùng bảng phân loại **240+ tên miền an toàn** trong hệ thống **Người Bạn Đồng Hành (`OGK`)**.
+Tài liệu này mô tả chi tiết luồng thực thi thật trên máy của trẻ, cơ chế tắt DNS-over-HTTPS (DoH), đối chiếu mã băm `SHA-256`, chính sách mặc định cho trẻ **6–11 tuổi**, và **Bộ dữ liệu kiểm thử gợi ý (6 nhóm — 60 tên miền)** cùng bảng phân loại **251 tên miền an toàn** trong hệ thống **Người Bạn Đồng Hành (`OGK`)**.
 
 > **Quy định an toàn dữ liệu kiểm thử (Bắt buộc):**
-> Toàn bộ bảng phân loại tên miền (`240+` mục), bộ **6 nhóm — 60 tên miền gợi ý** và bộ kiểm thử `50/20` **chỉ sử dụng tên miền công khai an toàn** (trường học `*.edu.vn`, báo điện tử, kênh thiếu nhi, nền tảng game/mạng xã hội phổ biến, điểm cuối DoH chuẩn RFC, và tên miền giả lập `*.example.com` / `*.example.org` / `*.example.net`). Hệ thống **tuyệt đối không sử dụng, truy cập hay đính kèm tên miền có nội dung người lớn** trong mã nguồn, cấu hình hay tài liệu.
+> Toàn bộ bảng phân loại tên miền (`251` mục), bộ **6 nhóm — 60 tên miền gợi ý** và bộ kiểm thử `50/20` **chỉ sử dụng tên miền công khai an toàn** (trường học `*.edu.vn`, báo điện tử, kênh thiếu nhi, nền tảng game/mạng xã hội phổ biến, điểm cuối DoH chuẩn RFC, và tên miền giả lập `*.example.com` / `*.example.org` / `*.example.net`). Hệ thống **tuyệt đối không sử dụng, truy cập hay đính kèm tên miền có nội dung người lớn** trong mã nguồn, cấu hình hay tài liệu.
 
 ---
 
@@ -52,26 +52,34 @@ Tài liệu này mô tả chi tiết luồng thực thi thật trên máy của 
 
 ---
 
-## Luồng 2: Kiểm soát ứng dụng theo tiến trình + mã băm SHA-256 & Kết thúc tiến trình không im lặng
+## Luồng 2: Khám phá ứng dụng thật trên OS, đối chiếu tiến trình + SHA-256 & Kết thúc tiến trình không im lặng
 
-1. **Đối chiếu 2 lớp (`ogk_shared/binary_hash.py`):**
-   - `OGK-Agent` quét toàn bộ tiến trình đang chạy mỗi `2` giây (`psutil.process_iter(["pid", "name", "exe"])`) và tính `SHA-256` nhị phân thực tế trên đĩa (`compute_file_sha256`, cache theo `(path, size, mtime_ns)`).
+1. **Tự động khám phá ứng dụng đã cài đặt trên máy trẻ (bỏ qua ứng dụng hệ điều hành — `discover_installed_and_running_apps`):**
+   - Khi `OGK-Agent` khởi chạy, định kỳ mỗi `60` giây, hoặc khi phụ huynh bấm **"Quét lại ứng dụng trên máy trẻ"** (`POST /api/v1/devices/{deviceId}/apps/rescan` -> WebSocket `apps:rescan`), Agent quét các **ứng dụng người dùng đã cài đặt** trên máy trẻ và **bỏ qua các ứng dụng thuộc hệ điều hành** (`notepad.exe`, `calc.exe`, `mspaint.exe`, `regedit.exe`, `System32`, Windows Accessories/Terminal/WebView2/Redistributable, `/System/Applications/*`, tiện ích hệ thống GNOME/KDE):
+     - **Windows:** Registry `Uninstall` (HKLM/HKCU/WOW6432Node, gồm quét sâu 2 tầng thư mục cài đặt cho app Electron/Squirrel), `App Paths`, shortcut `.lnk` trong Start Menu & Desktop, thư mục `%LOCALAPPDATA%\Programs`, và các tiến trình người dùng đang chạy qua `psutil` (kể cả khi handle tiến trình không đọc được `exe` trực tiếp vẫn đối chiếu theo tên & đường dẫn đã biết để đánh dấu `running: true`).
+     - **macOS / Linux:** Quét `/Applications/*.app/Contents/Info.plist`, các tệp `.desktop` chuẩn XDG và tiến trình đang chạy.
+   - Tính ngay mã băm nhị phân `SHA-256` thật trên đĩa, **gắn mác tự động theo 4 nhóm (`Học tập`, `Trình duyệt`, `Giải trí`, `Game`)**, và cho phép **Phụ huynh chỉnh sửa nhóm của từng ứng dụng** trực tiếp trên App Phụ huynh (`PATCH /api/v1/devices/{deviceId}/apps/{appId}` -> lưu `source = "parent_custom"`).
+2. **Đối chiếu 2 lớp (`ogk_shared/binary_hash.py`):**
+   - `OGK-Agent` quét toàn bộ tiến trình đang chạy mỗi `2` giây (`psutil.process_iter(["pid", "name", "exe", "cmdline"])`) và tính `SHA-256` nhị phân thực tế trên đĩa (`compute_file_sha256`, cache theo `(path, size, mtime_ns)`).
    - **Lớp 1 (SHA-256):** So khớp `sha256Hashes` trước tiên. Dù đổi tên `notepad.exe` thành `game.exe`, mã băm `SHA-256` giữ nguyên nên vẫn bị nhận diện đúng là `Notepad / Ghi chú` và chặn kèm đúng lý do phụ huynh nhập.
    - **Lớp 2 (Tên tiến trình đa nền tảng):** Hỗ trợ đối chiếu linh hoạt cả tên có `.exe` lẫn tên không `.exe` (ví dụ `discord` ↔ `discord.exe`).
-   - **Khóa thiết bị / Hết ngân sách nhóm:** Khi máy đang ở trạng thái khóa (`locked_by_parent`, `quota_locked`, `schedule_locked`) hoặc nhóm ứng dụng hết ngân sách phút (`game_budget_locked`), `scan_and_enforce_processes(..., device_locked=...)` tự động chấm dứt mọi ứng dụng giải trí/trò chơi/trình duyệt không thuộc nhóm `Học tập` hoặc danh sách tiến trình hệ thống được bảo vệ.
-2. **Chấm dứt tiến trình & Thông báo giải thích không im lặng (`ogk_agent/process_monitor.py`):**
-   - Gọi `proc.terminate()`, chờ `0.15s`, sau đó `proc.kill()` nếu tiến trình còn chạy.
-   - Tạo sự kiện `BlockedProcessPopupSchema` (lưu `appName`, `processName`, `matchedBy`, `matchedSha256`, `reason`, `durationLabel`) để UI Máy của Trẻ bật hộp thoại giải thích + nút xin mở ứng dụng; đồng thời gọi `show_native_block_dialog()` để hiển thị thông báo gốc của hệ điều hành (Win32 `MessageBoxW` trên Windows, `osascript` trên macOS, `zenity`/`notify-send` trên Linux).
+   - **Bảo vệ trình duyệt phục vụ `http://localhost:3000` & Khóa thiết bị:**
+     - `_detect_local_ui_browser_names()` nhận diện các trình duyệt đang kết nối hoặc mở `localhost:3000` / `127.0.0.1:17890` (`protected_browser_names`) để Agent **không bao giờ tự giết trình duyệt đang hiển thị giao diện Máy của Trẻ**.
+     - Khi máy ở trạng thái khóa (`locked_by_parent`, `quota_locked`, `schedule_locked`), Agent chấm dứt ngay mọi ứng dụng người dùng ngoài trình duyệt (`Game`, `Giải trí`, phần mềm cá nhân) trừ các tiến trình hệ thống/khẩn cấp được bảo vệ (`explorer.exe`, `EmergencyDialer.exe`, `ogk_agent.exe`), đồng thời vẫn giữ trình duyệt hoạt động để trẻ xem màn hình khóa cứng + bấm **"Xin thêm giờ"** tại `http://localhost:3000` trong khi **DNS Proxy `127.0.0.1:53` chặn toàn bộ web bên ngoài** (trừ `*.edu.vn`, `tongdai111.vn`, `localhost`).
+3. **Chấm dứt tiến trình & Thông báo lý do trên máy trẻ (`ogk_agent/process_monitor.py`):**
+   - Giao diện Máy của Trẻ vẫn giữ mục **"Lý do app / web đang tạm chặn"** (`blockReasons`) để trẻ nắm rõ lý do ứng dụng hoặc web đang tắt quyền mở.
+   - Khi trẻ mở ứng dụng đang bị tắt quyền: Agent gọi `proc.terminate()` / `proc.kill()`, tạo `BlockedProcessPopupSchema` để **hiển thị hộp thoại lý do một lần** trên UI Máy của Trẻ (và hộp thoại OS gốc một lần); sau khi trẻ bấm **"Con đã hiểu (Đóng thông báo)"**, hộp thoại đóng hẳn — nhịp tim 60 giây, đồng bộ policy và quét ứng dụng thật không tự động mở lại thông báo, hộp thoại chỉ hiện lại nếu trẻ mở lại ứng dụng đó (PID mới).
 
 ---
 
 ## Luồng 3: Lọc website bằng DNS Proxy cục bộ `127.0.0.1:53` & Cưỡng chế SafeSearch
 
 1. **Máy chủ RFC 1035 thuần Python (`ogk_agent/dns_proxy.py`):**
-   - Lắng nghe cả **UDP và TCP** nghiêm ngặt trên loopback `127.0.0.1:53` (`validate_loopback_dns_host` từ chối `0.0.0.0` hoặc IP LAN).
+   - Lắng nghe cả **UDP và TCP** nghiêm ngặt trên loopback `127.0.0.1:53` (và `::1:53` nếu khả dụng; `validate_loopback_dns_host` từ chối `0.0.0.0` hoặc IP LAN).
+   - **Phân giải cục bộ `localhost` / `*.localhost`:** `LocalDnsProxyServer.process_wire_query()` tự trả lời trực tiếp bản ghi `A -> 127.0.0.1` và `AAAA -> ::1` (`RCODE_NOERROR`) mà không chuyển tiếp ra DNS ngoài (`8.8.8.8`), đảm bảo `http://localhost:3000` và `http://127.0.0.1:17890` luôn truy cập thông suốt kể cả khi mất mạng hoặc khi đang khóa máy.
    - Duyệt phân cấp tên miền `iter_domain_hierarchy`: chặn một tên miền cha (ví dụ `roblox.com` hoặc `casino-promo.example.com`) tự động chặn toàn bộ tên miền con (`play.roblox.com`, `vip.casino-promo.example.com`) bằng `NXDOMAIN` (hoặc sinkhole `0.0.0.0`).
    - Tôn trọng `game_budget_locked`: khi ngân sách nhóm Trò chơi cạn, các tên miền trong nhóm `games` bị chặn tự động ngay cả ở gói `12–14 tuổi`.
-2. **Hạ tầng phân loại 6 nhóm (`≥ 240` mục an toàn) & Chính sách mặc định 6–11 tuổi:**
+2. **Hạ tầng phân loại 6 nhóm (`251` mục an toàn) & Chính sách mặc định 6–11 tuổi:**
    | Mã nhóm | Tên nhóm | 6–8 tuổi | 9–11 tuổi | 12–14 tuổi |
    |---|---|---|---|---|
    | `education` | **Giáo dục** | Cho phép (`allow`) | Cho phép (`allow`) | Cho phép (`allow`) |

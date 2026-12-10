@@ -641,6 +641,7 @@ class AgentLocalEnrollRequest(BaseModel):
 
 class ToggleAppRequest(BaseModel):
     enabled: bool
+    category: AppCategory | None = None
     reason: str | None = None
     durationLabel: str | None = None
     durationMinutes: int | None = Field(default=None, ge=1, le=10080)

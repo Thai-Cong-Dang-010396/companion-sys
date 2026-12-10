@@ -46,6 +46,7 @@ Phù hợp khi lập trình viên muốn kiểm tra toàn bộ luồng thật t�
 ### 1.2. Tin cậy chứng chỉ HTTPS tự ký (chỉ làm 1 lần trên trình duyệt)
 1. Mở trình duyệt vào **`https://127.0.0.1:8443/health`**.
 2. Chọn **Advanced (Nâng cao) → Tiếp tục truy cập `127.0.0.1`** để trình duyệt cho phép gọi HTTPS + WSS tới `OGK-Server` local.
+3. Với kết nối từ `OGK-Agent` tới `https://127.0.0.1:8443` / `https://localhost:8443`, `AgentSettings` **tự động nhận diện tệp `backend/certs/cert.pem`** làm CA tin cậy (khi chưa đặt `OGK_CA_CERT_PATH`) nên xác thực TLS 1.2+ hoạt động thông suốt ngay lập tức.
 
 ### 1.3. Đăng nhập & Kết nối trên giao diện (`http://localhost:3000`)
 
@@ -54,8 +55,9 @@ Phù hợp khi lập trình viên muốn kiểm tra toàn bộ luồng thật t�
    - **URL OGK-Server (HTTPS)**: `https://127.0.0.1:8443`
    - **Email / Tài khoản**: `phuhuynh@ogk.local`
    - **Mật khẩu**: `ogk-demo-parent-change-me`
-   - **Device ID của con**: `pc-phong-hoc`
+   - **Device ID của con**: `pc-phong-hoc` (hoặc chọn thiết bị mới ghép đôi trong danh sách thả xuống)
 2. Bấm **Đăng nhập vào App Phụ huynh** → Dashboard tải dữ liệu từ SQLite WAL và kết nối `wss://127.0.0.1:8443/ws`.
+3. Ở tab **Ứng dụng × Khung giờ**, nếu danh sách vẫn hiện mục `seed` ban đầu hoặc vừa cài thêm phần mềm trên máy trẻ, bấm **"Quét lại ứng dụng trên máy trẻ"** (hoặc chờ nhịp tim 60 giây) để đồng bộ ngay ứng dụng thật cùng mã băm `SHA-256`.
 
 #### B. Phía Máy của Trẻ (`OGK-Agent`)
 1. Chuyển sang tab **Máy của Trẻ (Agent)** (không cần đăng nhập Phụ huynh).
@@ -64,6 +66,7 @@ Phù hợp khi lập trình viên muốn kiểm tra toàn bộ luồng thật t�
    - **Cổng HTTP cục bộ**: `17890`
    - **Local Token (`X-OGK-Local-Token`)**: `ogk-local-dev-token` *(khớp với token truyền ở Terminal 2)*
 3. Bấm **Lưu & Kết nối lại** → Giao diện lấy dữ liệu thật từ `http://127.0.0.1:17890/api/v1/agent/status`.
+4. **Lưu ý khi bật DNS Proxy (`127.0.0.1:53`) hoặc khóa máy:** `OGK-Agent` tự phân giải `localhost` về `127.0.0.1` / `::1` và **không bao giờ đóng trình duyệt đang mở `http://localhost:3000`**, nên trẻ vẫn xem được đồng hồ đếm ngược, màn hình khóa và nút **Xin thêm giờ** ngay cả khi mọi trang web giải trí bên ngoài đang bị chặn.
 
 ---
 
@@ -167,8 +170,9 @@ Phù hợp khi lập trình viên muốn kiểm tra toàn bộ luồng thật t�
    - Chuyển sang tab **Máy của Trẻ (Agent)**.
    - Bấm **`127.0.0.1:17890`** → Tắt **Mock** → nhập Local Token `token-may-tre-bi-mat` → **Lưu & Kết nối lại**.
 
-5. **Gắn `Device ID` mới vào App Phụ huynh trên Máy A**:
-   - Trên App Phụ huynh (Máy A), mở **Cấu hình OGK-Server** (hoặc ngay tại màn hình đăng nhập), đổi **Device ID của con** từ `pc-phong-hoc` sang **`dev-xxxxxxxxxx`** vừa ghép đôi → bấm **Lưu & Test kết nối**.
+5. **Gắn `Device ID` mới vào App Phụ huynh trên Máy A & Đồng bộ ứng dụng thật**:
+   - Trên App Phụ huynh (Máy A), mở hộp thoại **Ghép đôi thiết bị mới** (tự động cập nhật danh sách thiết bị sau khi ghép đôi) hoặc đổi **Device ID của con** sang **`dev-xxxxxxxxxx`** vừa ghép đôi → bấm **Lưu & Test kết nối**.
+   - Ngay khi thiết bị `Online`, bấm **"Quét lại ứng dụng trên máy trẻ"** trong mục **Ứng dụng × Khung giờ** để nhận toàn bộ ứng dụng cài đặt/đang chạy thật từ Máy B.
 
 ---
 
@@ -193,19 +197,21 @@ Sau khi đã ghép đôi thành công ở bước 2.3 (thông tin token đã n�
 cd C:\duong-dan-toi-du-an\backend
 .venv\Scripts\Activate.ps1
 
-# Ghi cấu hình cố định vào backend\.env trước khi cài service:
+# Khuyên dùng script cài đặt tự động (cài ACL ProgramData, Windows Service SYSTEM, bật DNS 127.0.0.1 & tắt DoH):
+.\scripts\install_child_agent_windows.ps1 -ServerUrl "https://192.168.1.50:8443" -LocalToken "token-may-tre-bi-mat"
+
+# Hoặc tự ghi cấu hình cố định vào backend\.env rồi cài service:
 # OGK_AGENT_SERVER_URL=https://192.168.1.50:8443
 # OGK_LOCAL_TOKEN=token-may-tre-bi-mat
-# OGK_VERIFY_SSL=false   (hoặc khai báo OGK_CA_CERT_PATH=C:\...\cert.pem)
-
-python -m ogk_agent.windows_service --startup auto install
-python -m ogk_agent.windows_service start
+# OGK_CA_CERT_PATH=C:\duong-dan-toi-cert.pem   (hoặc OGK_SERVER_CERT_SHA256=<pin>)
+# python -m ogk_agent.windows_service --startup auto install
+# python -m ogk_agent.windows_service start
 ```
-Từ lúc này, mỗi khi Máy B khởi động Windows, `OGKAgentService` tự chạy ngầm dưới tài khoản `LocalSystem`, bảo vệ policy kể cả khi trẻ tắt mạng (áp dụng `fail-open` sau 3 ngày), và luôn mở cổng cục bộ `127.0.0.1:17890` cho giao diện **Máy của Trẻ**.
+Từ lúc này, mỗi khi Máy B khởi động Windows, `OGKAgentService` tự chạy ngầm dưới tài khoản `LocalSystem`, bảo vệ policy kể cả khi trẻ tắt mạng (áp dụng `fail-open` sau 3 ngày), tự chuyển DNS sang `127.0.0.1` + tắt DoH (và khôi phục nguyên trạng khi chạy `.\scripts\uninstall_child_agent_windows.ps1`), giữ `http://localhost:3000` luôn mở được cho giao diện **Máy của Trẻ**.
 
 ---
 
 ## Kiểm tra nhanh kết nối giữa 2 máy đã thông suốt chưa
 
-1. **Test Xin–Duyệt (Máy B → Máy A)**: Trên Máy B, bấm **Xin thêm giờ** → gửi lý do. Ngay lập tức ở tab **Yêu cầu** trên App Phụ huynh (Máy A) sẽ hiện lời xin mới qua WebSocket; khi Phụ huynh bấm **Duyệt**, `OGK-Agent` trên Máy B đồng bộ lại thời lượng thêm giờ.
-2. **Test Lệnh khẩn `< 5s` (Máy A → Máy B)**: Trên App Phụ huynh (Máy A), vào **Điều khiển từ xa** → bấm **Gửi** ở mục **Cho nghỉ 15 phút** hoặc **Khóa máy ngay** → lệnh đẩy qua WebSocket xuống Máy B trong dưới 5 giây và hiển thị banner công khai cho trẻ thấy.
+1. **Test Xin–Duyệt (Máy B → Máy A)**: Trên Máy B, bấm **Xin thêm giờ** → gửi lý do. Ngay lập tức ở tab **Yêu cầu** trên App Phụ huynh (Máy A) sẽ hiện lời xin mới qua WebSocket; khi Phụ huynh bấm **Duyệt**, `OGK-Agent` trên Máy B cập nhật lại đồng hồ đếm ngược.
+2. **Test Lệnh khẩn `< 5s` (Máy A → Máy B)**: Trên App Phụ huynh (Máy A), bấm **Khóa máy ngay**, **Mở khóa**, hoặc **`+15 phút`** (ở Tổng quan hoặc **Điều khiển từ xa**) → lệnh đẩy qua WebSocket xuống Máy B trong dưới 5 giây, đồng hồ đếm ngược trên Máy B cập nhật ngay và khi khóa máy trẻ vẫn mở được `http://localhost:3000` để xem màn hình khóa + xin thêm giờ.

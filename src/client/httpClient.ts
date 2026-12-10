@@ -630,6 +630,7 @@ export class ParentHttpClient {
     appId: string,
     enabled: boolean,
     options?: {
+      category?: AppCategory;
       reason?: string;
       durationLabel?: string;
       durationMinutes?: number;
@@ -648,6 +649,9 @@ export class ParentHttpClient {
         method: 'PATCH',
         body: {
           enabled,
+          ...(options?.category !== undefined
+            ? { category: options.category }
+            : {}),
           reason: options?.reason,
           durationLabel: options?.durationLabel,
           durationMinutes: options?.durationMinutes,

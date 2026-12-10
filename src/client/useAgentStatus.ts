@@ -65,6 +65,22 @@ export function useAgentStatus({
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const ackedPopupIdsRef = useRef<Set<string>>(new Set());
+
+  const applyAckFilter = useCallback(
+    (data: AgentStatusResponse): AgentStatusResponse => {
+      if (ackedPopupIdsRef.current.size === 0 || !data.blockedPopups?.length) {
+        return data;
+      }
+      return {
+        ...data,
+        blockedPopups: data.blockedPopups.map((p) =>
+          ackedPopupIdsRef.current.has(p.id) ? { ...p, acknowledged: true } : p
+        ),
+      };
+    },
+    []
+  );
 
   const fetchStatus = useCallback(async () => {
     if (!enabled) return;
@@ -76,7 +92,7 @@ export function useAgentStatus({
     try {
       const data = await client.agent.getStatus(controller.signal);
       if (controller.signal.aborted) return;
-      setStatus(data);
+      setStatus(applyAckFilter(data));
       setConnectionState('connected');
       setConnectionError(null);
       setLastSyncedAt(data.syncedAt || new Date().toISOString());
@@ -93,11 +109,12 @@ export function useAgentStatus({
         setIsLoading(false);
       }
     }
-  }, [client, enabled, configSignature]);
+  }, [client, enabled, configSignature, applyAckFilter]);
 
   useEffect(() => {
     if (!enabled) return;
 
+    ackedPopupIdsRef.current.clear();
     setStatus(null);
     setLastSyncedAt(null);
     setConnectionError(null);
@@ -148,11 +165,11 @@ export function useAgentStatus({
 
   const acknowledgeConsent = useCallback(
     async (note?: string): Promise<AgentStatusResponse> => {
-      const updated = await client.agent.acknowledgeConsent(note);
+      const updated = applyAckFilter(await client.agent.acknowledgeConsent(note));
       setStatus(updated);
       return updated;
     },
-    [client]
+    [client, applyAckFilter]
   );
 
   const completeTask = useCallback(
@@ -166,6 +183,8 @@ export function useAgentStatus({
 
   const acknowledgeBlockPopup = useCallback(
     async (popupId: string): Promise<void> => {
+      ackedPopupIdsRef.current.add(popupId);
+      abortRef.current?.abort();
       setStatus((prev) =>
         prev
           ? {
@@ -187,11 +206,13 @@ export function useAgentStatus({
       action: DemoSimulateAction,
       options?: { value?: number | null; category?: AppCategory | null }
     ): Promise<AgentStatusResponse> => {
-      const updated = await client.agent.simulateDemo(action, options);
+      const updated = applyAckFilter(
+        await client.agent.simulateDemo(action, options)
+      );
       setStatus(updated);
       return updated;
     },
-    [client]
+    [client, applyAckFilter]
   );
 
   return {

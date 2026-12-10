@@ -712,22 +712,10 @@ export class OgkMockAdapter {
         targetName: app.name,
         reason:
           app.blockReason?.trim() ||
-          app.scheduleText ||
-          'Ứng dụng đang bị tắt quyền mở theo thỏa thuận gia đình.',
-        durationLabel: app.blockDurationLabel ?? null,
-        unlockHint: 'Con có thể gửi lời xin phép bố mẹ nếu cần dùng.',
+          `Phụ huynh tạm tắt quyền mở ứng dụng này (lịch: ${app.scheduleText}).`,
+        durationLabel: app.blockDurationLabel?.trim() || undefined,
+        unlockHint: 'Con có thể bấm “Xin thêm giờ” hoặc xin mở ứng dụng kèm lý do.',
       })),
-      ...(gameApp?.enabled
-        ? [
-            {
-              kind: 'app' as const,
-              targetName: gameApp.name,
-              reason: `Ngoài khung giờ cho phép (${gameApp.scheduleText}).`,
-              durationLabel: gameApp.scheduleText,
-              unlockHint: 'Mở lại T7 lúc 19:00 hoặc bấm Xin bố mẹ mở ngay.',
-            },
-          ]
-        : []),
       ...blockedOrCustomCats.map((cat) => ({
         kind: 'web' as const,
         targetName:
@@ -1097,6 +1085,7 @@ export class OgkMockAdapter {
     appId: string,
     enabled?: boolean,
     options?: {
+      category?: AppCategory;
       reason?: string;
       durationLabel?: string;
       durationMinutes?: number;
@@ -1104,10 +1093,28 @@ export class OgkMockAdapter {
       sha256Hashes?: string[];
     }
   ): Promise<AppRule[]> {
+    const prevTarget = this.state.apps.find((a) => a.id === appId);
+    const categoryIconMap: Record<AppCategory, AppRule['iconType']> = {
+      'Học tập': 'math',
+      'Trình duyệt': 'browser',
+      'Giải trí': 'video',
+      Game: 'game',
+    };
     this.state.apps = this.state.apps.map((app) => {
       if (app.id !== appId) return app;
       const nextEnabled = enabled !== undefined ? enabled : !app.enabled;
       if (!nextEnabled && isProtectedAppName(app.name)) return app;
+      const nextCategory = options?.category ?? app.category;
+      const categoryChanged =
+        options?.category !== undefined && options.category !== app.category;
+      const nextIconType = categoryChanged
+        ? categoryIconMap[nextCategory]
+        : app.iconType;
+      const nextSource = categoryChanged
+        ? ('parent_custom' as const)
+        : app.source === 'seed'
+        ? ('parent_custom' as const)
+        : app.source;
       const nextExecutableNames =
         options?.executableNames !== undefined
           ? options.executableNames.map((e) => e.trim().toLowerCase()).filter(Boolean)
@@ -1118,15 +1125,34 @@ export class OgkMockAdapter {
               .map((h) => h.trim().toLowerCase())
               .filter((h) => /^[0-9a-f]{64}$/.test(h))
           : app.sha256Hashes;
+      const categoryOnlyEdit =
+        options?.category !== undefined &&
+        nextEnabled === app.enabled &&
+        options.reason === undefined &&
+        options.durationLabel === undefined &&
+        options.durationMinutes === undefined &&
+        options.executableNames === undefined &&
+        options.sha256Hashes === undefined;
       if (nextEnabled) {
         return {
           ...app,
           enabled: true,
+          category: nextCategory,
+          iconType: nextIconType,
+          source: nextSource,
           executableNames: nextExecutableNames,
           sha256Hashes: nextSha256Hashes,
           blockReason: null,
           blockDurationLabel: null,
           blockUntil: null,
+        };
+      }
+      if (categoryOnlyEdit) {
+        return {
+          ...app,
+          category: nextCategory,
+          iconType: nextIconType,
+          source: nextSource,
         };
       }
       const durationLabel =
@@ -1137,6 +1163,9 @@ export class OgkMockAdapter {
       return {
         ...app,
         enabled: false,
+        category: nextCategory,
+        iconType: nextIconType,
+        source: nextSource,
         executableNames: nextExecutableNames,
         sha256Hashes: nextSha256Hashes,
         blockReason:
@@ -1149,11 +1178,20 @@ export class OgkMockAdapter {
       };
     });
     const targetApp = this.state.apps.find((a) => a.id === appId);
+    if (targetApp?.enabled) {
+      this.state.blockedPopups = (this.state.blockedPopups ?? []).map((p) =>
+        p.appId === appId && !p.acknowledged ? { ...p, acknowledged: true } : p
+      );
+    }
     if (targetApp) {
+      const catChanged =
+        prevTarget && options?.category && prevTarget.category !== options.category;
       this.pushAuditLog(
         'Phụ huynh',
         'app_rule_toggled',
-        targetApp.enabled
+        catChanged
+          ? `Đổi phân nhóm “${targetApp.name}” sang ${targetApp.category}.`
+          : targetApp.enabled
           ? `Cập nhật/mở quyền sử dụng “${targetApp.name}” (${targetApp.sha256Hashes?.length ?? 0} SHA-256).`
           : `Tạm chặn “${targetApp.name}” (${targetApp.blockDurationLabel || 'đến khi mở lại'}).`
       );

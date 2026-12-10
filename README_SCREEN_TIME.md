@@ -11,7 +11,7 @@ Tài liệu này mô tả chi tiết luồng dữ liệu, máy trạng thái, c�
 |   App Phụ huynh (React)   | <------------------------------> |    OGK-Server (FastAPI)   |
 | - Hạn mức T2–T6 / T7–CN   |                                  | - PolicyBundle + version  |
 | - Ma trận lịch tuần 7×48  |                                  | - TaskReward + AuditLog   |
-| - Ngân sách nhóm ứng dụng |                                  | - Idempotent Telemetry    |
+| - Ngân sách nhóm ứng dụng |                                  | - Lệnh Khóa / Mở / +15p   |
 | - Giao & duyệt nhiệm vụ   |                                  +-------------+-------------+
 +---------------------------+                                                ^
                                               HTTPS Heartbeat (60s)          |
@@ -19,10 +19,10 @@ Tài liệu này mô tả chi tiết luồng dữ liệu, máy trạng thái, c�
                                               Batch Events (Idempotent)      v
 +---------------------------+    HTTP 127.0.0.1 + LocalToken   +---------------------------+
 |    Máy của Trẻ (React)    | <------------------------------> |  OGK-Agent (Python/SQLite)|
-| - Cảnh báo 10 / 5 / 1 phút|                                  | - Monotonic Tick Loop 2s  |
-| - Thanh đếm ân hạn 60 giây|                                  | - OS Idle GetLastInputInfo|
-| - Bộ đếm nhóm độc lập     |                                  | - Anti-Clock-Tamper Guard |
-| - Báo xong nhiệm vụ thưởng|                                  | - 7×48 Slot Enforcement   |
+| - Đếm ngược thực từng giây|                                  | - Monotonic Tick Loop 2s  |
+| - Cảnh báo 10 / 5 / 1 phút|                                  | - OS Idle GetLastInputInfo|
+| - Thanh đếm ân hạn 60 giây|                                  | - Anti-Clock-Tamper Guard |
+| - Màn khóa cứng + Xin giờ |                                  | - 7×48 Slot + Lock App/DNS|
 +---------------------------+                                  +---------------------------+
 ```
 
@@ -35,12 +35,13 @@ Tài liệu này mô tả chi tiết luồng dữ liệu, máy trạng thái, c�
 1. **Cấu hình trên App Phụ huynh (`Hồ sơ & Độ tuổi`):**
    - Phụ huynh chọn nhóm tuổi hoặc chỉnh trực tiếp `weekdayLimitMinutes` (Thứ 2 – Thứ 6) và `weekendLimitMinutes` (Thứ 7 – Chủ nhật), ví dụ `90` phút ngày thường hoặc `3` phút để kiểm thử nhanh.
    - Có tùy chọn `resetUsageToday` để đặt lại bộ đếm hôm nay về `0` khi kiểm chứng.
-2. **Lưu & đồng bộ Policy (`PUT /api/v1/devices/{deviceId}/age-profile`):**
-   - `OGK-Server` tăng `policy_version`, lưu vào DB, ghi `AuditLog`, đặt `consentPending = true` và đẩy WebSocket xuống `OGK-Agent`.
+2. **Lưu, đồng bộ Policy & Lệnh khẩn từ xa (`+15 phút`, `Khóa máy ngay`, `Mở khóa máy`):**
+   - Khi lưu hồ sơ (`PUT /api/v1/devices/{deviceId}/age-profile`), `OGK-Server` tăng `policy_version`, ký HMAC-SHA256, ghi `AuditLog`, đặt `consentPending = true` và đẩy WebSocket xuống `OGK-Agent`.
    - Hàm `compute_effective_daily_limit(policy, local_now)` chọn `weekendLimitMinutes` nếu `weekday() >= 5` (T7/CN) hoặc `weekdayLimitMinutes` nếu T2–T6, rồi cộng thêm `bonusMinutes`.
-3. **Thực thi khóa đúng hạn (`3 phút = 180 giây`):**
-   - Trong `OGK-Agent`, vòng lặp `advance_usage_tick` tích lũy `active_seconds_today` từng giây theo `time.monotonic()`.
-   - Khi `active_seconds_today >= eff_limit * 60`, Agent chuyển sang 60 giây ân hạn (nếu `apply_grace=True`) rồi khóa cứng (`quotaLocked = True`), gửi sự kiện `quota_locked` về Server và hiển thị màn hình khóa kèm tùy chọn **"Xin thêm giờ"**.
+   - Trên App Phụ huynh (cả thanh tóm tắt Tổng quan lẫn thẻ **Điều khiển từ xa**), phụ huynh có nút bấm trực tiếp **Cộng thêm `+15 phút` (`add_minutes_15`)**, **Khóa máy ngay (`lock_now`)** và **Mở khóa (`unlock`)**: khi gửi `add_minutes_15`, `bonusMinutes` tăng thêm `15` phút và nếu máy đang bị `quotaLocked` hoặc `lockedByParent` mà tổng thời gian mới lớn hơn đã dùng, hệ thống tự động mở khóa và đồng bộ ngay (`< 5s`) xuống `OGK-Agent`.
+3. **Thực thi khóa đúng hạn, đồng hồ đếm ngược thực từng giây & Khóa cứng trên Máy của Trẻ:**
+   - Trong `OGK-Agent`, vòng lặp `advance_usage_tick` tích lũy `active_seconds_today` từng giây theo `time.monotonic()` và trả về `remainingSecondsToday` chính xác từng giây cho giao diện Máy của Trẻ (`ChildAgent.tsx` đếm ngược 1 giây/lần khi không tạm dừng và tự khớp lại theo `remainingSecondsToday` ngay khi có lệnh khóa, mở khóa hoặc `+15 phút`).
+   - Khi `active_seconds_today >= eff_limit * 60`, Agent chuyển sang 60 giây ân hạn (nếu `apply_grace=True`) rồi khóa cứng (`quotaLocked = True`). Khi máy bị khóa (`lockedByParent`, `quotaLocked`, hoặc `scheduleLocked`), giao diện Máy của Trẻ hiển thị màn hình khóa toàn trang kèm nút **"Xin thêm giờ"** và các liên kết ngoại lệ an toàn; phía OS, `OGK-Agent` đóng các ứng dụng người dùng ngoài trình duyệt và `LocalDnsProxyServer` (`127.0.0.1:53`) chặn toàn bộ website bên ngoài trừ `localhost` (để giữ `http://localhost:3000` luôn hoạt động) và các miền trường học/bảo vệ trẻ em (`*.edu.vn`, `tongdai111.vn`).
 
 ---
 

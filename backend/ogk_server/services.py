@@ -30,7 +30,10 @@ from ogk_shared.activity_events import (
     extract_second_level_domain,
     normalize_activity_subject,
 )
-from ogk_shared.binary_hash import normalize_sha256_list
+from ogk_shared.binary_hash import (
+    is_os_or_system_application,
+    normalize_sha256_list,
+)
 from ogk_shared.crypto_utils import sign_policy_payload
 from ogk_shared.domain_catalog import (
     LEGACY_WEB_CATEGORY_MAP,
@@ -806,18 +809,36 @@ def sync_discovered_apps_for_device(
                     matched = r
                     break
 
+        if matched is not None and matched.app_id in matched_ids:
+            # Avoid letting one seed template (e.g. app-browser listing msedge/chrome/firefox)
+            # drop additional real apps installed on the child's machine.
+            if (getattr(matched, "source", "seed") or "seed") == "seed" or matched.app_id != item.appId:
+                matched = None
+
         if matched is not None:
             if matched.app_id in matched_ids:
                 continue
             matched_ids.add(matched.app_id)
-            exes = list(dict.fromkeys([*_row_exes(matched), exe_name]))
-            hashes = list(
-                dict.fromkeys(_row_hashes(matched) + ([sha] if sha else []))
-            )
-            paths = list(
-                dict.fromkeys(([exe_path] if exe_path else []) + _row_paths(matched))
-            )
             was_seed = (getattr(matched, "source", "seed") or "seed") == "seed"
+            exes = (
+                [exe_name]
+                if was_seed
+                else list(dict.fromkeys([*_row_exes(matched), exe_name]))
+            )
+            hashes = (
+                ([sha] if sha else [])
+                if was_seed
+                else list(
+                    dict.fromkeys(_row_hashes(matched) + ([sha] if sha else []))
+                )
+            )
+            paths = (
+                ([exe_path] if exe_path else [])
+                if was_seed
+                else list(
+                    dict.fromkeys(([exe_path] if exe_path else []) + _row_paths(matched))
+                )
+            )
             next_name = (item.name or matched.name) if was_seed else matched.name
             next_cat = (item.category or matched.category) if was_seed else matched.category
             next_icon = (item.iconType or matched.icon_type) if was_seed else matched.icon_type
@@ -860,7 +881,7 @@ def sync_discovered_apps_for_device(
                 matched.schedule_text = next_sched
                 changed = True
         else:
-            if len(existing_rows) + len(matched_ids) >= max_apps:
+            if len(matched_ids) >= max_apps:
                 continue
             app_id = item.appId.strip() or f"app-{exe_name}"
             if app_id in matched_ids or app_id in by_id:
@@ -892,7 +913,20 @@ def sync_discovered_apps_for_device(
     for row in existing_rows:
         if row.app_id in matched_ids:
             continue
-        if _is_untouched_seed(row):
+        row_exes = _row_exes(row)
+        row_paths = _row_paths(row)
+        is_stale_os_app = (
+            getattr(row, "source", "seed") == "os_discovery"
+            and bool(row.enabled)
+            and row.block_reason is None
+            and bool(row_exes)
+            and is_os_or_system_application(
+                exe_name=row_exes[0],
+                exe_path=row_paths[0] if row_paths else None,
+                display_name=row.name,
+            )
+        )
+        if _is_untouched_seed(row) or is_stale_os_app:
             db.delete(row)
             changed = True
         elif bool(getattr(row, "running_now", False)):

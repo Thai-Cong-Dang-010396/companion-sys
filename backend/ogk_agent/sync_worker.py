@@ -229,8 +229,8 @@ class AgentSyncWorker:
                 await self.flush_unsynced_requests(client=client)
                 await self.flush_pending_consent(client=client)
                 await self.pull_reports(client=client)
-            except httpx.HTTPError:
-                pass
+            except httpx.HTTPError as exc:
+                logger.warning("Post-enrollment sync warning: %s", exc)
             self._wake_loops()
             return paired
         finally:
@@ -607,15 +607,21 @@ class AgentSyncWorker:
 
             if hb.policyOutdated:
                 await self.pull_policy(client=client)
-                if discovered:
-                    self.store.merge_discovered_apps(discovered)
+            if discovered and (
+                hb.policyOutdated
+                or any(r.source == "seed" for r in self.store.get_policy().apps)
+            ):
+                self.store.merge_discovered_apps(discovered)
 
             await self.flush_buffered_events(client=client)
             await self.flush_unsynced_requests(client=client)
             await self.flush_pending_consent(client=client)
             await self.pull_reports(client=client)
             return hb
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Heartbeat sync to %s failed: %s", self.settings.server_url, exc
+            )
             return None
         finally:
             if owns_client:
@@ -837,11 +843,7 @@ class AgentSyncWorker:
             recorded = self.store.record_blocked_popup(popup)
             dialog_key = (popup.appId, popup.processName.lower())
             now_mono = time.monotonic()
-            last_shown = self._last_dialog_shown.get(dialog_key, -1e9)
-            should_show_native = self.settings.native_block_popup and (
-                recorded or (now_mono - last_shown >= 6.0)
-            )
-            if should_show_native:
+            if self.settings.native_block_popup and recorded:
                 self._last_dialog_shown[dialog_key] = now_mono
                 show_native_block_dialog(
                     app_name=popup.appName,

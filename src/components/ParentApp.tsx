@@ -83,6 +83,7 @@ import type {
 
 interface BlockActionOptions {
   enabled?: boolean;
+  category?: AppCategory;
   reason?: string;
   durationLabel?: string;
   durationMinutes?: number;
@@ -1819,11 +1820,11 @@ export function ParentApp({
                   Ứng dụng &amp; Khung giờ
                 </h2>
                 <p className="text-[14px] text-[#475569] mt-1 max-w-2xl leading-relaxed">
-                  Cho phép app nào, vào giờ nào. Ứng dụng được nhận diện theo{' '}
+                  Tự động quét ứng dụng đã cài đặt trên máy trẻ (bỏ qua ứng dụng thuộc hệ điều hành), gắn mác theo 4 nhóm{' '}
                   <strong className="font-semibold text-[#102A43]">
-                    đường dẫn + mã hash + chữ ký nhà phát hành
+                    Học tập, Trình duyệt, Giải trí, Game
                   </strong>{' '}
-                  nên đổi tên file không qua mặt được.
+                  và nhận diện theo đường dẫn + mã SHA-256. Phụ huynh có thể đổi nhóm của từng ứng dụng cho phù hợp.
                 </p>
               </div>
 
@@ -1950,11 +1951,33 @@ export function ParentApp({
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 shrink-0">
-                      <span
-                        className={`px-3 py-1 rounded-full text-[12px] font-semibold whitespace-nowrap ${badgeStyle}`}
+                      <select
+                        aria-label={`Chọn nhóm cho ${app.name}`}
+                        value={app.category}
+                        disabled={pendingActionKey === `app-${app.id}`}
+                        onChange={(e) => {
+                          const nextCategory = e.target.value as AppCategory;
+                          if (nextCategory !== app.category) {
+                            void onToggleApp(app.id, {
+                              enabled: app.enabled,
+                              category: nextCategory,
+                            });
+                          }
+                        }}
+                        className={`px-3 py-1 rounded-full text-[12px] font-semibold cursor-pointer border border-black/10 focus:outline-none focus:ring-2 focus:ring-[#0F766E]/30 disabled:opacity-60 ${badgeStyle}`}
                       >
-                        {app.category}
-                      </span>
+                        {(['Học tập', 'Trình duyệt', 'Giải trí', 'Game'] as AppCategory[]).map(
+                          (catOpt) => (
+                            <option
+                              key={catOpt}
+                              value={catOpt}
+                              className="bg-white text-[#102A43]"
+                            >
+                              {catOpt}
+                            </option>
+                          )
+                        )}
+                      </select>
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[13px] text-[#475569] whitespace-nowrap text-right">
                           {app.enabled

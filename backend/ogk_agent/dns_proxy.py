@@ -383,7 +383,10 @@ class LocalDnsProxyServer:
                 ),
             }
 
-        if norm in ("localhost", "localhost.localdomain"):
+        if (
+            norm in ("localhost", "localhost.localdomain")
+            or norm.endswith(".localhost")
+        ):
             return {
                 "domain": norm,
                 "action": "allow",
@@ -393,10 +396,11 @@ class LocalDnsProxyServer:
                 "matchedRuleDomain": norm,
                 "subdomainInherited": False,
                 "protectedException": True,
+                "localLoopback": True,
                 "safeSearchApplied": False,
                 "safeSearchTarget": None,
                 "safeSearchIp": None,
-                "reason": "Miền loopback cục bộ (localhost) luôn được giữ mở để giao tiếp với OGK-Agent.",
+                "reason": "Miền loopback cục bộ (localhost) luôn phân giải trực tiếp về 127.0.0.1 / ::1.",
             }
 
         classification = classify_domain(
@@ -411,6 +415,7 @@ class LocalDnsProxyServer:
         if (
             cfg.device_locked
             and norm not in ("localhost", "localhost.localdomain")
+            and not norm.endswith(".localhost")
             and not classification["protectedException"]
         ):
             lock_reason = cfg.device_lock_reason.strip() or "Thiết bị đang ở trạng thái Khóa"
@@ -742,6 +747,32 @@ class LocalDnsProxyServer:
 
             return build_dns_response(
                 raw_packet, question, rcode=RCODE_NOERROR, answers=answers
+            )
+
+        # Local loopback (localhost) -> answer immediately with 127.0.0.1 / ::1 (never query 8.8.8.8)
+        if decision.get("localLoopback"):
+            self.allowed_queries += 1
+            loopback_answers: list[bytes] = []
+            if question.qtype == DNS_TYPE_A:
+                loopback_answers.append(
+                    _build_rr(
+                        question.qname,
+                        DNS_TYPE_A,
+                        socket.inet_pton(socket.AF_INET, "127.0.0.1"),
+                        ttl=60,
+                    )
+                )
+            elif question.qtype == DNS_TYPE_AAAA:
+                loopback_answers.append(
+                    _build_rr(
+                        question.qname,
+                        DNS_TYPE_AAAA,
+                        socket.inet_pton(socket.AF_INET6, "::1"),
+                        ttl=60,
+                    )
+                )
+            return build_dns_response(
+                raw_packet, question, rcode=RCODE_NOERROR, answers=loopback_answers
             )
 
         # Allowed -> forward to upstream DNS (do NOT retain allowed URL history)

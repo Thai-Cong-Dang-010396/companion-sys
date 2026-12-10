@@ -1382,12 +1382,25 @@ def create_server_app(
 
         old_state = {
             "enabled": bool(rule.enabled),
+            "category": rule.category,
             "blockReason": rule.block_reason,
             "blockDurationLabel": rule.block_duration_label,
         }
+        prev_enabled = bool(rule.enabled)
         rule.enabled = body.enabled
-        if getattr(rule, "source", "seed") == "seed":
+        if body.category is not None and body.category != rule.category:
+            rule.category = body.category
+            icon_for_cat = {
+                "Học tập": "math",
+                "Trình duyệt": "browser",
+                "Giải trí": "video",
+                "Game": "game",
+            }.get(body.category, "math")
+            rule.icon_type = icon_for_cat
             rule.source = "parent_custom"
+        elif getattr(rule, "source", "seed") == "seed":
+            rule.source = "parent_custom"
+
         if body.executableNames is not None:
             cleaned_exes = [
                 e.strip().lower() for e in body.executableNames if e and e.strip()
@@ -1397,11 +1410,20 @@ def create_server_app(
             rule.sha256_hashes_json = json.dumps(
                 normalize_sha256_list(body.sha256Hashes)
             )
+        category_only_edit = (
+            body.category is not None
+            and prev_enabled == bool(body.enabled)
+            and body.reason is None
+            and body.durationLabel is None
+            and body.durationMinutes is None
+            and body.executableNames is None
+            and body.sha256Hashes is None
+        )
         if body.enabled:
             rule.block_reason = None
             rule.block_duration_label = None
             rule.block_until = None
-        else:
+        elif not category_only_edit:
             cleaned_reason = (body.reason or "").strip()
             cleaned_duration = (body.durationLabel or "").strip()
             rule.block_reason = (
@@ -1430,12 +1452,14 @@ def create_server_app(
             old_value=old_state,
             new_value={
                 "enabled": bool(rule.enabled),
+                "category": rule.category,
                 "blockReason": rule.block_reason,
                 "blockDurationLabel": rule.block_duration_label,
             },
             details={
                 "appId": app_id,
                 "enabled": body.enabled,
+                "category": rule.category,
                 "sha256Count": len(json.loads(getattr(rule, "sha256_hashes_json", "[]") or "[]")),
                 "blockReason": rule.block_reason,
                 "blockDurationLabel": rule.block_duration_label,
@@ -2586,7 +2610,8 @@ def create_server_app(
                 {"apps": [a.model_dump() for a in apps_payload]},
             )
         if (
-            prev_quota_locked != bool(device.quota_locked)
+            apps_changed
+            or prev_quota_locked != bool(device.quota_locked)
             or prev_schedule_locked != bool(device.schedule_locked)
             or prev_tamper != int(device.clock_tamper_count or 0)
             or prev_grace != int(device.grace_remaining_seconds or 0)

@@ -122,25 +122,30 @@ class AgentSettings(BaseSettings):
             use_dpapi_for_keyfile=True,
         )
 
+    def _resolved_ca_cert_path(self) -> str | None:
+        if self.ca_cert_path.strip():
+            return str(Path(self.ca_cert_path).expanduser().resolve())
+        from urllib.parse import urlparse
+
+        parsed = urlparse(self.server_url)
+        host = (parsed.hostname or "").strip().lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            local_dev_cert = Path(__file__).resolve().parents[1] / "certs" / "cert.pem"
+            if local_dev_cert.is_file():
+                return str(local_dev_cert)
+        return None
+
     @property
     def httpx_verify(self):
         if not self.verify_ssl:
             return False
-        ca_path = (
-            str(Path(self.ca_cert_path).expanduser().resolve())
-            if self.ca_cert_path.strip()
-            else None
+        return build_tls12_ssl_context(
+            ca_cert_path=self._resolved_ca_cert_path(), verify_ssl=True
         )
-        return build_tls12_ssl_context(ca_cert_path=ca_path, verify_ssl=True)
 
     def build_ws_ssl_context(self):
-        ca_path = (
-            str(Path(self.ca_cert_path).expanduser().resolve())
-            if self.ca_cert_path.strip()
-            else None
-        )
         return build_tls12_ssl_context(
-            ca_cert_path=ca_path,
+            ca_cert_path=self._resolved_ca_cert_path(),
             verify_ssl=bool(self.verify_ssl),
         )
 
@@ -155,16 +160,11 @@ class AgentSettings(BaseSettings):
             return
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 443
-        ca_path = (
-            str(Path(self.ca_cert_path).expanduser().resolve())
-            if self.ca_cert_path.strip()
-            else None
-        )
         verify_tls_endpoint_pin(
             host,
             port,
             pins,
-            ca_cert_path=ca_path,
+            ca_cert_path=self._resolved_ca_cert_path(),
             verify_ssl=bool(self.verify_ssl),
         )
 
