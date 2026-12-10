@@ -121,10 +121,12 @@ python3 -m unittest backend/tests/test_app_and_dns_filtering.py -v
 
 ### 2. Cài đặt & chạy thật trên máy Windows của trẻ (Administrator PowerShell)
 ```powershell
-# Cài dịch vụ OGK-Agent (SYSTEM), tự chuyển DNS card mạng sang 127.0.0.1 và tắt DoH trình duyệt
-.\backend\scripts\install_child_agent_windows.ps1
+# Cài dịch vụ OGK-Agent (SYSTEM), tự chuyển DNS card mạng sang 127.0.0.1,
+# tắt DoH trình duyệt và chạy ngầm giao diện http://localhost:3000/?mode=agent
+.\backend\scripts\install_child_agent_windows.ps1 -ServerUrl "https://<IP-SERVER>:8443" -LocalToken "ogk-local-dev-token" -AllowInsecureDevSsl
+# (Hoặc dùng -CaCertPath "C:\duong-dan\cert.pem" thay cho -AllowInsecureDevSsl khi ghim chứng chỉ)
 
-# Khi cần gỡ cài đặt & khôi phục nguyên trạng DNS cũ:
+# Khi cần gỡ cài đặt, dừng localhost:3000 & khôi phục nguyên trạng DNS cũ:
 .\backend\scripts\uninstall_child_agent_windows.ps1
 ```
 

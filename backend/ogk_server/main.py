@@ -64,10 +64,12 @@ from ogk_server.security import (
 )
 from ogk_server.seed import seed_device_defaults, seed_initial_data
 from ogk_server.services import (
+    _format_last_seen,
     apply_remote_command_to_device,
     build_policy_bundle,
     build_state_snapshot,
     build_weekly_usage_and_reports,
+    compute_effective_agent_online,
     ensure_device_child_profile,
     get_device_or_404,
     get_owned_child_or_404,
@@ -201,13 +203,39 @@ def create_server_app(
                 with dbm.SessionLocal() as db:
                     purge_expired_server_records(db, cfg.retention_days)
 
+        async def _agent_staleness_sweep_loop() -> None:
+            while True:
+                await asyncio.sleep(20)
+                try:
+                    offline_updates: list[tuple[str, str]] = []
+                    with dbm.SessionLocal() as db:
+                        online_devs = db.query(Device).filter(Device.online.is_(True)).all()
+                        for d in online_devs:
+                            paired = is_device_paired(db, d)
+                            if not compute_effective_agent_online(
+                                db, d, paired=paired, ws_hub=ws_hub
+                            ):
+                                offline_updates.append((d.id, _format_last_seen(d.last_seen_at)))
+                    for dev_id, last_seen_txt in offline_updates:
+                        await ws_hub.broadcast_to_parents(
+                            dev_id,
+                            "agent:status",
+                            {"deviceId": dev_id, "online": False, "lastSeenAt": last_seen_txt},
+                        )
+                except Exception:
+                    pass
+
         purge_task = asyncio.create_task(_retention_purge_loop())
+        sweep_task = asyncio.create_task(_agent_staleness_sweep_loop())
         try:
             yield
         finally:
             purge_task.cancel()
+            sweep_task.cancel()
             with suppress(asyncio.CancelledError):
                 await purge_task
+            with suppress(asyncio.CancelledError):
+                await sweep_task
 
     app = FastAPI(
         title="OGK-Server (Người Bạn Đồng Hành)",
@@ -1315,7 +1343,9 @@ def create_server_app(
             paired = is_device_paired(db, d)
             if not paired:
                 continue
-            effective_online = bool(d.online and paired)
+            effective_online = compute_effective_agent_online(
+                db, d, paired=paired, ws_hub=ws_hub
+            )
             result.append(
                 ParentDeviceListItemSchema(
                     deviceId=d.id,
@@ -1347,7 +1377,7 @@ def create_server_app(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Thiết bị chưa được ghép đôi hoặc đã bị thu hồi.",
             )
-        return build_state_snapshot(db, device, cfg)
+        return build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
 
     @app.patch(
         "/api/v1/devices/{device_id}/apps/{app_id}",
@@ -1395,7 +1425,8 @@ def create_server_app(
                 "Trình duyệt": "browser",
                 "Giải trí": "video",
                 "Game": "game",
-            }.get(body.category, "math")
+                "Khác": "other",
+            }.get(body.category, "other")
             rule.icon_type = icon_for_cat
             rule.source = "parent_custom"
         elif getattr(rule, "source", "seed") == "seed":
@@ -1843,7 +1874,7 @@ def create_server_app(
         db.commit()
         db.refresh(device)
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id,
             "request:resolved",
@@ -1929,7 +1960,7 @@ def create_server_app(
         await ws_hub.broadcast_to_parents(
             device.id, "remote:command", notice_payload.model_dump()
         )
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2154,7 +2185,7 @@ def create_server_app(
         db.commit()
         db.refresh(device)
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2192,7 +2223,7 @@ def create_server_app(
         db.commit()
         db.refresh(device)
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2267,7 +2298,7 @@ def create_server_app(
         db.commit()
         db.refresh(device)
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2326,7 +2357,7 @@ def create_server_app(
         db.commit()
         db.refresh(device)
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2377,7 +2408,7 @@ def create_server_app(
         db.commit()
         db.refresh(device)
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2413,7 +2444,7 @@ def create_server_app(
         if not task:
             raise HTTPException(status_code=404, detail="Không tìm thấy nhiệm vụ.")
         if task.status == "approved":
-            return build_state_snapshot(db, device, cfg)
+            return build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
 
         old_task_status = task.status
         task.status = body.decision
@@ -2458,7 +2489,7 @@ def create_server_app(
         db.commit()
         db.refresh(device)
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2505,7 +2536,7 @@ def create_server_app(
         device.policy_version += 1
         db.commit()
         db.refresh(device)
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2617,7 +2648,7 @@ def create_server_app(
             or prev_grace != int(device.grace_remaining_seconds or 0)
             or prev_used != int(device.used_minutes_today)
         ):
-            snapshot = build_state_snapshot(db, device, cfg)
+            snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
             await ws_hub.broadcast_to_parents(
                 device.id, "device:snapshot", snapshot.model_dump()
             )
@@ -2703,7 +2734,7 @@ def create_server_app(
         db.commit()
         db.refresh(device)
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2779,7 +2810,7 @@ def create_server_app(
             a.type in ("blocked_app", "blocked_domain", "locked")
             for a in body.activityEvents
         ):
-            snap = build_state_snapshot(db, device, cfg)
+            snap = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
             await ws_hub.broadcast_to_parents(
                 device.id, "device:snapshot", snap.model_dump()
             )
@@ -2832,7 +2863,7 @@ def create_server_app(
         device.policy_version += 1
         db.commit()
 
-        snapshot = build_state_snapshot(db, device, cfg)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(
             device.id, "device:snapshot", snapshot.model_dump()
         )
@@ -2928,6 +2959,37 @@ def create_server_app(
         await websocket.accept()
         bound_device_id = deviceId
         await ws_hub.register_parent(bound_device_id, websocket)
+
+        async def _send_current_status(target_device_id: str) -> None:
+            if not target_device_id:
+                return
+            try:
+                with dbm.SessionLocal() as db:
+                    dev = db.query(Device).filter(Device.id == target_device_id).first()
+                    if not dev:
+                        return
+                    paired = is_device_paired(db, dev)
+                    eff_online = compute_effective_agent_online(
+                        db, dev, paired=paired, ws_hub=ws_hub
+                    )
+                    last_seen_txt = (
+                        _format_last_seen(dev.last_seen_at) if paired else "Chưa ghép đôi"
+                    )
+                await websocket.send_json(
+                    {
+                        "type": "agent:status",
+                        "payload": {
+                            "deviceId": target_device_id,
+                            "online": eff_online,
+                            "paired": paired,
+                            "lastSeenAt": last_seen_txt,
+                        },
+                    }
+                )
+            except Exception:
+                pass
+
+        await _send_current_status(bound_device_id)
         try:
             while True:
                 raw = await websocket.receive_text()
@@ -2956,6 +3018,7 @@ def create_server_app(
                         bound_device_id, str(next_device_id), websocket
                     )
                     bound_device_id = str(next_device_id)
+                    await _send_current_status(bound_device_id)
         except WebSocketDisconnect:
             pass
         finally:
@@ -3042,6 +3105,23 @@ def create_server_app(
             pass
         finally:
             await ws_hub.unregister_agent(device_id, websocket)
+            if not ws_hub.has_agent(device_id):
+                last_seen_txt = "Ngoại tuyến"
+                with dbm.SessionLocal() as db:
+                    dev = db.query(Device).filter(Device.id == device_id).first()
+                    if dev:
+                        dev.online = False
+                        db.commit()
+                        last_seen_txt = _format_last_seen(dev.last_seen_at)
+                await ws_hub.broadcast_to_parents(
+                    device_id,
+                    "agent:status",
+                    {
+                        "deviceId": device_id,
+                        "online": False,
+                        "lastSeenAt": last_seen_txt,
+                    },
+                )
 
     return app
 

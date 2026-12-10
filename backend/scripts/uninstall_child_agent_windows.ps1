@@ -1,23 +1,46 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Gỡ cài đặt OGKAgentService và khôi phục nguyên trạng DNS (IPv4/IPv6) + chính sách DoH gốc cho Windows.
+  Gỡ cài đặt OGKAgentService / tác vụ nền OGKChildUI và khôi phục nguyên trạng DNS (IPv4/IPv6) + chính sách DoH gốc cho Windows.
+.PARAMETER FrontendPort
+  Cổng giao diện máy trẻ cần dừng tiến trình lắng nghe (mặc định 3000).
 .PARAMETER RemoveData
   Tùy chọn xóa luôn thư mục dữ liệu cục bộ ProgramData\OGK-Agent và tệp .env cấu hình.
 #>
 param(
+    [int]$FrontendPort = 3000,
     [switch]$RemoveData
 )
 
 $ErrorActionPreference = "Continue"
 $BackendDir = (Resolve-Path "$PSScriptRoot\..").Path
+$RepoRoot = (Resolve-Path "$BackendDir\..").Path
 $DataDir = Join-Path $env:ProgramData "OGK-Agent"
 $PythonExe = Join-Path $BackendDir ".venv\Scripts\python.exe"
 if (-not (Test-Path $PythonExe)) {
     $PythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
 }
 
-Write-Host "[OGK] Dang dung dich vu OGKAgentService..." -ForegroundColor Cyan
+function Stop-ProcessOnTcpPort {
+    param([int]$Port)
+    try {
+        $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        foreach ($conn in $conns) {
+            if ($conn.OwningProcess -gt 4) {
+                Stop-Process -Id $conn.OwningProcess -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        # ignore
+    }
+}
+
+Write-Host "[OGK] Dang dung dich vu OGKAgentService va giao dien nen OGKChildUI..." -ForegroundColor Cyan
+foreach ($taskName in @("OGKAgentServiceTask", "OGKChildUI")) {
+    & schtasks.exe /End /TN $taskName 2>$null | Out-Null
+    & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
+}
+
 if ($PythonExe) {
     Push-Location $BackendDir
     try {
@@ -37,6 +60,9 @@ if ($svc) {
     }
     & sc.exe delete OGKAgentService | Out-Null
 }
+
+Stop-ProcessOnTcpPort -Port 17890
+Stop-ProcessOnTcpPort -Port $FrontendPort
 
 Write-Host "[OGK] Dang khoi phuc DNS card mang va go policy tat DoH trinh duyet..." -ForegroundColor Cyan
 if ($PythonExe) {
@@ -72,11 +98,14 @@ if ($RemoveData) {
     if (Test-Path $DataDir) {
         Remove-Item -Path $DataDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    $EnvPath = Join-Path $BackendDir ".env"
-    if (Test-Path $EnvPath) {
-        Remove-Item -Path $EnvPath -Force -ErrorAction SilentlyContinue
+    foreach ($p in @(
+        (Join-Path $BackendDir ".env"),
+        (Join-Path $RepoRoot ".env.local")
+    )) {
+        if (Test-Path $p) {
+            Remove-Item -Path $p -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
-Write-Host "[OGK] Da dung, go cai dat dich vu va khoi phuc nguyen trang DNS he thong cu." -ForegroundColor Green
-
+Write-Host "[OGK] Da dung agent + giao dien localhost:$FrontendPort, go cai dat va khoi phuc nguyen trang DNS he thong cu." -ForegroundColor Green

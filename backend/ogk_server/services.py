@@ -221,6 +221,8 @@ def _infer_icon_type(category: str, app_name: str) -> str:
         return "video"
     if "chat" in lower or "discord" in lower:
         return "chat"
+    if "khác" in lower or "other" in lower:
+        return "other"
     return "math"
 
 
@@ -243,7 +245,7 @@ def _infer_app_category(device: Device, app_subject: str) -> str:
         return "Game"
     if any(k in lower_sub for k in ("video", "vlc", "player", "chat", "discord", "giải trí")):
         return "Giải trí"
-    return "Học tập"
+    return "Khác"
 
 
 def build_weekly_usage_and_reports(
@@ -349,6 +351,7 @@ def build_weekly_usage_and_reports(
         "Trình duyệt": "#0284C7",
         "Giải trí": "#F59E0B",
         "Game": "#6366F1",
+        "Khác": "#64748B",
     }
     total_cat_secs = sum(category_seconds.values())
     category_distribution: list[CategoryDistributionItemSchema] = []
@@ -840,18 +843,37 @@ def sync_discovered_apps_for_device(
                 )
             )
             next_name = (item.name or matched.name) if was_seed else matched.name
-            next_cat = (item.category or matched.category) if was_seed else matched.category
-            next_icon = (item.iconType or matched.icon_type) if was_seed else matched.icon_type
+            existing_source = getattr(matched, "source", "seed") or "seed"
+            auto_reclassify = was_seed or (
+                existing_source == "os_discovery"
+                and bool(matched.enabled)
+                and matched.block_reason is None
+            )
+            next_cat = (
+                (item.category or "Khác") if auto_reclassify else matched.category
+            )
+            next_icon = (
+                (item.iconType or "other") if auto_reclassify else matched.icon_type
+            )
+            next_enabled = (
+                True
+                if (
+                    next_cat == "Khác"
+                    and existing_source != "parent_custom"
+                    and matched.block_reason is None
+                )
+                else bool(matched.enabled)
+            )
             next_verif = _build_verification(exe_path, exe_name, sha)
             next_source = (
                 "parent_custom"
-                if getattr(matched, "source", "") == "parent_custom"
+                if existing_source == "parent_custom"
                 else "os_discovery"
             )
             next_running = bool(item.running)
             next_sched = (
                 matched.schedule_text
-                if (not matched.enabled or matched.block_reason is not None)
+                if (not next_enabled or matched.block_reason is not None)
                 else ("Đang chạy trên máy trẻ" if next_running else "Đã cài trên máy trẻ")
             )
             new_exes_json = json.dumps(exes, ensure_ascii=False)
@@ -861,6 +883,7 @@ def sync_discovered_apps_for_device(
                 matched.name != next_name
                 or matched.category != next_cat
                 or matched.icon_type != next_icon
+                or bool(matched.enabled) != next_enabled
                 or matched.verification != next_verif
                 or matched.executables_json != new_exes_json
                 or getattr(matched, "sha256_hashes_json", "[]") != new_hashes_json
@@ -872,6 +895,7 @@ def sync_discovered_apps_for_device(
                 matched.name = next_name
                 matched.category = next_cat
                 matched.icon_type = next_icon
+                matched.enabled = next_enabled
                 matched.verification = next_verif
                 matched.executables_json = new_exes_json
                 matched.sha256_hashes_json = new_hashes_json
@@ -893,12 +917,12 @@ def sync_discovered_apps_for_device(
                 app_id=app_id[:64],
                 name=(item.name or exe_name)[:120],
                 verification=_build_verification(exe_path, exe_name, sha)[:240],
-                category=(item.category or "Giải trí")[:40],
+                category=(item.category or "Khác")[:40],
                 schedule_text=(
                     "Đang chạy trên máy trẻ" if next_running else "Đã cài trên máy trẻ"
                 ),
                 enabled=True,
-                icon_type=(item.iconType or "math")[:24],
+                icon_type=(item.iconType or "other")[:24],
                 executables_json=json.dumps([exe_name], ensure_ascii=False),
                 sha256_hashes_json=json.dumps([sha] if sha else [], ensure_ascii=False),
                 executable_paths_json=json.dumps(
@@ -1099,11 +1123,50 @@ def serialize_tasks(db: Session, device_id: str) -> list[TaskRewardSchema]:
     ]
 
 
+def compute_effective_agent_online(
+    db: Session,
+    device: Device,
+    *,
+    paired: bool,
+    ws_hub: Any = None,
+    stale_after_seconds: int = 90,
+) -> bool:
+    if not paired:
+        if device.online:
+            device.online = False
+            db.commit()
+        return False
+
+    if ws_hub is not None and ws_hub.has_agent(device.id):
+        if not device.online:
+            device.online = True
+            db.commit()
+        return True
+
+    last_seen = getattr(device, "last_seen_at", None)
+    if device.online and last_seen is not None:
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        age_sec = (utc_now() - last_seen).total_seconds()
+        if age_sec <= stale_after_seconds:
+            return True
+
+    if device.online:
+        device.online = False
+        db.commit()
+    return False
+
+
 def build_state_snapshot(
-    db: Session, device: Device, settings: ServerSettings
+    db: Session,
+    device: Device,
+    settings: ServerSettings,
+    ws_hub: Any = None,
 ) -> OgkStateSnapshotSchema:
     paired = is_device_paired(db, device)
-    effective_online = bool(device.online and paired)
+    effective_online = compute_effective_agent_online(
+        db, device, paired=paired, ws_hub=ws_hub
+    )
     weekly_usage, reports = build_weekly_usage_and_reports(db, device)
     audit_logs = serialize_audit_logs(db, device.id, limit=50)
     profiles = resolve_device_age_profiles(device)

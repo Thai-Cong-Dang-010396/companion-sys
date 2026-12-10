@@ -60,11 +60,12 @@ Phù hợp khi lập trình viên muốn kiểm tra toàn bộ luồng thật t�
 3. Ở tab **Ứng dụng × Khung giờ**, nếu danh sách vẫn hiện mục `seed` ban đầu hoặc vừa cài thêm phần mềm trên máy trẻ, bấm **"Quét lại ứng dụng trên máy trẻ"** (hoặc chờ nhịp tim 60 giây) để đồng bộ ngay ứng dụng thật cùng mã băm `SHA-256`.
 
 #### B. Phía Máy của Trẻ (`OGK-Agent`)
-1. Chuyển sang tab **Máy của Trẻ (Agent)** (không cần đăng nhập Phụ huynh).
-2. Bấm nút **`127.0.0.1:17890`** ở góc trên phải header Agent (hoặc **Cấu hình cổng / Token**):
+1. Chuyển sang tab **Máy của Trẻ (Agent)** (hoặc mở thẳng `http://localhost:3000/?mode=agent`, không cần đăng nhập Phụ huynh).
+2. Nếu tự chạy dev bằng `start-child-agent.ps1` / `start-child-agent.sh`, bấm nút **`127.0.0.1:17890`** ở góc trên phải header Agent (hoặc **Cấu hình cổng / Token**):
    - **Tắt** công tắc **Chế độ Mock (`VITE_USE_MOCK`)**.
    - **Cổng HTTP cục bộ**: `17890`
    - **Local Token (`X-OGK-Local-Token`)**: `ogk-local-dev-token` *(khớp với token truyền ở Terminal 2)*
+   *(Lưu ý: Nếu cài bằng `.\backend\scripts\install_child_agent_windows.ps1`, giao diện chạy ngầm tại `http://localhost:3000/?mode=agent` đã tự cấu hình sẵn token và tắt Mock.)*
 3. Bấm **Lưu & Kết nối lại** → Giao diện lấy dữ liệu thật từ `http://127.0.0.1:17890/api/v1/agent/status`.
 4. **Lưu ý khi bật DNS Proxy (`127.0.0.1:53`) hoặc khóa máy:** `OGK-Agent` tự phân giải `localhost` về `127.0.0.1` / `::1` và **không bao giờ đóng trình duyệt đang mở `http://localhost:3000`**, nên trẻ vẫn xem được đồng hồ đếm ngược, màn hình khóa và nút **Xin thêm giờ** ngay cả khi mọi trang web giải trí bên ngoài đang bị chặn.
 
@@ -77,13 +78,14 @@ Phù hợp khi lập trình viên muốn kiểm tra toàn bộ luồng thật t�
 [ MÁY A: Phụ huynh + OGK-Server ]                     [ MÁY B: Máy của Trẻ ]
   - OGK-Server: 0.0.0.0:8443 (HTTPS + WSS)  <======>   - OGK-Agent (Windows Service SYSTEM)
   - React Parent UI: http://localhost:3000    Mạng LAN    chỉ mở 127.0.0.1:17890 nội bộ
-  - IP ví dụ: 192.168.1.50                    hoặc VPN    - React Child UI: http://localhost:3000
-                                                HTTPS       nối tới 127.0.0.1:17890
+  - IP ví dụ: 192.168.1.50                    hoặc VPN    - Child UI chạy ngầm: http://localhost:3000/?mode=agent
+                                                HTTPS       nối tới 127.0.0.1:17890 (đã nạp sẵn Token)
 ```
 
 > **Nguyên tắc bảo mật kiến trúc**:
 > - Chỉ **`OGK-Server` (cổng `8443`)** mở ra mạng LAN/Internet qua HTTPS.
-> - **`OGK-Agent` (cổng `17890`)** trên Máy B **LUÔN bind `127.0.0.1`** (không bao giờ mở ra mạng ngoài); mọi giao tiếp ra ngoài từ Máy B đều do `OGK-Agent` chủ động kết nối tới `OGK-Server` bằng `access_token` + `refresh_token` sau khi ghép đôi.
+> - **`OGK-Agent` (cổng `17890`)** và giao diện **`http://localhost:3000`** trên Máy B **LUÔN bind `127.0.0.1`** (không mở ra mạng ngoài); mọi giao tiếp ra ngoài từ Máy B đều do `OGK-Agent` chủ động kết nối tới `OGK-Server` bằng `access_token` + `refresh_token` sau khi ghép đôi.
+> - Trên App Phụ huynh (Máy A), trạng thái thiết bị chỉ hiển thị **Online** khi `OGK-Agent` của Máy B thực sự giữ kết nối WebSocket / heartbeat với `OGK-Server`, và tự chuyển sang **Offline** ngay khi Agent ngắt kết nối hoặc mất tín hiệu quá 90 giây.
 
 ---
 
@@ -115,103 +117,129 @@ Phù hợp khi lập trình viên muốn kiểm tra toàn bộ luồng thật t�
    - URL: `https://127.0.0.1:8443` (hoặc `https://192.168.1.50:8443`)
    - Tài khoản: `phuhuynh@ogk.local` / `ogk-demo-parent-change-me`
 5. **Tạo mã ghép đôi 8 ký tự (hiệu lực 10 phút)** cho Máy B:
-   - Mở PowerShell / Terminal khác trên Máy A (thay `<PARENT_JWT>` bằng token sau khi login, hoặc gọi login lấy token):
-   - **Windows PowerShell:**
-     ```powershell
-     $login = Invoke-RestMethod -Uri "https://127.0.0.1:8443/api/v1/auth/login" -Method POST `
-       -ContentType "application/json" `
-       -Body '{"username":"phuhuynh@ogk.local","password":"ogk-demo-parent-change-me"}' -SkipCertificateCheck
+   - **Cách nhanh trên App Phụ huynh (khuyên dùng):** Bấm nút **Ghép đôi máy trẻ** trên thanh tiêu đề → nhập tên bé, tuổi, tên máy → bấm **Tạo mã ghép đôi 8 ký tự** (ví dụ: `K9M4P7Q2`).
+   - *(Hoặc gọi API bằng PowerShell/Terminal nếu tự động hóa script:)*
+     - **Windows PowerShell:**
+       ```powershell
+       $login = Invoke-RestMethod -Uri "https://127.0.0.1:8443/api/v1/auth/login" -Method POST `
+         -ContentType "application/json" `
+         -Body '{"username":"phuhuynh@ogk.local","password":"ogk-demo-parent-change-me"}' -SkipCertificateCheck
 
-     $pair = Invoke-RestMethod -Uri "https://127.0.0.1:8443/api/v1/enrollment/codes" -Method POST `
-       -Headers @{ Authorization = "Bearer $($login.token)" } -ContentType "application/json" `
-       -Body '{"deviceName":"May-Be-An","childName":"An","childAge":11}' -SkipCertificateCheck
+       $pair = Invoke-RestMethod -Uri "https://127.0.0.1:8443/api/v1/enrollment/codes" -Method POST `
+         -Headers @{ Authorization = "Bearer $($login.token)" } -ContentType "application/json" `
+         -Body '{"deviceName":"May-Be-An","childName":"An","childAge":11}' -SkipCertificateCheck
 
-     Write-Host "MA GHEP DOI 8 KY TU (han 10 phut): $($pair.code)" -ForegroundColor Green
-     ```
-   - **Linux / macOS (`curl`):**
-     ```bash
-     TOKEN=$(curl -sk -X POST https://127.0.0.1:8443/api/v1/auth/login \
-       -H "Content-Type: application/json" \
-       -d '{"username":"phuhuynh@ogk.local","password":"ogk-demo-parent-change-me"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+       Write-Host "MA GHEP DOI 8 KY TU (han 10 phut): $($pair.code)" -ForegroundColor Green
+       ```
+     - **Linux / macOS (`curl`):**
+       ```bash
+       TOKEN=$(curl -sk -X POST https://127.0.0.1:8443/api/v1/auth/login \
+         -H "Content-Type: application/json" \
+         -d '{"username":"phuhuynh@ogk.local","password":"ogk-demo-parent-change-me"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
 
-     curl -sk -X POST https://127.0.0.1:8443/api/v1/enrollment/codes \
-       -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-       -d '{"deviceName":"May-Be-An","childName":"An","childAge":11}'
-     ```
-   Ghi lại mã 8 ký tự (ví dụ: `K9M4P7Q2`).
+       curl -sk -X POST https://127.0.0.1:8443/api/v1/enrollment/codes \
+         -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+         -d '{"deviceName":"May-Be-An","childName":"An","childAge":11}'
+       ```
 
 ---
 
-### 2.3. Cài đặt & Ghép đôi trên MÁY B (Máy của Trẻ — `OGK-Agent`)
+### 2.3. Cài đặt & Ghép đôi trên MÁY B (Máy của Trẻ — Chạy ngầm Windows thật)
 
-1. Copy thư mục dự án (hoặc tối thiểu thư mục `backend/` + `scripts/`, hoặc cả repo nếu mở giao diện Child UI trên Máy B).
-2. Chạy script khởi động kèm địa chỉ IP của Máy A và mã 8 ký tự vừa tạo (thêm `-WithUi` / `--with-ui` nếu muốn mở giao diện **Máy của Trẻ** trực tiếp trên Máy B):
-   - **Windows PowerShell (Máy B):**
+#### Cách A — Cài đặt chuẩn chạy ngầm cả Agent (`SYSTEM`) + Giao diện `localhost:3000` (Khuyên dùng trên Windows)
+1. Copy thư mục dự án lên Máy B, sau đó chuẩn bị `.venv` Python trong `backend\` (nếu chưa có):
+   ```powershell
+   cd C:\duong-dan-toi-du-an\backend
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   pip install -r requirements.txt
+   ```
+2. Mở **PowerShell với quyền Administrator** và chạy `install_child_agent_windows.ps1`:
+   - Nếu nối tới `OGK-Server` dev trong LAN dùng chứng chỉ tự ký (`dev_cert.py`):
      ```powershell
-     .\scripts\start-child-agent.ps1 `
+     cd C:\duong-dan-toi-du-an\backend
+     .\scripts\install_child_agent_windows.ps1 `
        -ServerUrl "https://192.168.1.50:8443" `
-       -LocalToken "token-may-tre-bi-mat" `
-       -PairCode "K9M4P7Q2" `
-       -WithUi
+       -LocalToken "ogk-local-dev-token" `
+       -AllowInsecureDevSsl
      ```
-   - **Linux / macOS (Máy B):**
-     ```bash
-     ./scripts/start-child-agent.sh \
-       --server-url="https://192.168.1.50:8443" \
-       --local-token="token-may-tre-bi-mat" \
-       --pair-code="K9M4P7Q2" \
-       --with-ui
+   - Nếu đã copy `certs\cert.pem` từ Máy A sang Máy B (khuyên dùng để ghim TLS chặt):
+     ```powershell
+     cd C:\duong-dan-toi-du-an\backend
+     .\scripts\install_child_agent_windows.ps1 `
+       -ServerUrl "https://192.168.1.50:8443" `
+       -LocalToken "ogk-local-dev-token" `
+       -CaCertPath "C:\duong-dan-toi-cert.pem"
      ```
-3. Ngay khi chạy xong, terminal Máy B sẽ báo:
-   `[GHEP DOI THANH CONG] Device ID moi: dev-xxxxxxxxxx`
-   Đồng thời Agent tự động lưu `access_token`, `refresh_token`, tải policy về SQLite WAL (`ProgramData\OGK-Agent\agent_cache.db`), chạy nhịp tim 60 giây và giữ kết nối WebSocket `/ws/agent/dev-xxxxxxxxxx`.
+3. **Script tự động hoàn tất mọi bước sau (không cần mở CMD phụ):**
+   - Ghi `.env` vào cả `backend\.env` và `C:\ProgramData\OGK-Agent\.env` (tránh lỗi service chạy từ `System32` không đọc được token/URL).
+   - Cài đặt & khởi chạy `OGKAgentService` quyền `SYSTEM` (tự động dự phòng bằng Task Scheduler `OGKAgentServiceTask` nếu `pythonservice.exe` không phản hồi) và kiểm tra thực tế `http://127.0.0.1:17890/health` + `/api/v1/agent/status` khớp token.
+   - Bật DNS Proxy `127.0.0.1:53`, chuyển DNS card mạng sang `127.0.0.1` và tắt DoH trên trình duyệt.
+   - Build giao diện `dist/` và khởi chạy ngầm máy chủ cục bộ **`http://localhost:3000/?mode=agent`** (Task `OGKChildUI`, tự nạp sẵn `X-OGK-Local-Token` và chế độ Trẻ), sau đó mở thẳng trình duyệt để trẻ tương tác.
+4. **Ghép đôi Máy B với Máy A ngay trên giao diện:**
+   - Trên trình duyệt Máy B đang mở `http://localhost:3000/?mode=agent`, bấm **"Ghép đôi mã 8 ký tự"**.
+   - Nhập mã 8 ký tự vừa tạo ở Máy A (ví dụ `K9M4P7Q2`), kiểm tra địa chỉ Server `https://192.168.1.50:8443` và bấm **Ghép đôi ngay**.
+   - Ngay khi ghép đôi xong: Máy A tự động nhận `Device ID` mới, hiện trạng thái **Online** và tự quét danh sách ứng dụng thật từ Máy B.
 
-4. **Xem giao diện Máy của Trẻ trên Máy B (`http://localhost:3000`)**:
-   - Chuyển sang tab **Máy của Trẻ (Agent)**.
-   - Bấm **`127.0.0.1:17890`** → Tắt **Mock** → nhập Local Token `token-may-tre-bi-mat` → **Lưu & Kết nối lại**.
-
-5. **Gắn `Device ID` mới vào App Phụ huynh trên Máy A & Đồng bộ ứng dụng thật**:
-   - Trên App Phụ huynh (Máy A), mở hộp thoại **Ghép đôi thiết bị mới** (tự động cập nhật danh sách thiết bị sau khi ghép đôi) hoặc đổi **Device ID của con** sang **`dev-xxxxxxxxxx`** vừa ghép đôi → bấm **Lưu & Test kết nối**.
-   - Ngay khi thiết bị `Online`, bấm **"Quét lại ứng dụng trên máy trẻ"** trong mục **Ứng dụng × Khung giờ** để nhận toàn bộ ứng dụng cài đặt/đang chạy thật từ Máy B.
+#### Cách B — Chạy thử nhanh (Dev foreground) hoặc trên Linux/macOS
+- **Windows PowerShell (Máy B):**
+  ```powershell
+  .\scripts\start-child-agent.ps1 `
+    -ServerUrl "https://192.168.1.50:8443" `
+    -LocalToken "ogk-local-dev-token" `
+    -PairCode "K9M4P7Q2" `
+    -WithUi
+  ```
+- **Linux / macOS (Máy B):**
+  ```bash
+  ./scripts/start-child-agent.sh \
+    --server-url="https://192.168.1.50:8443" \
+    --local-token="ogk-local-dev-token" \
+    --pair-code="K9M4P7Q2" \
+    --with-ui
+  ```
+*(Khi chạy bằng `-WithUi` / `--with-ui` trên môi trường dev `npm run dev`, nếu cần cấu hình thủ công thì bấm **`127.0.0.1:17890`** trên UI → tắt **Mock** → nhập đúng Local Token → **Lưu & Kết nối lại**.)*
 
 ---
 
 ### 2.4. Kết nối qua Internet (khác mạng Wi-Fi)
 Nếu Máy A và Máy B **không chung mạng LAN**:
-1. Trên Máy A, chạy `OGK-Server` cổng `8443` (hoặc HTTP nội bộ cổng `8000`) và trỏ một HTTPS Tunnel có chứng chỉ hợp lệ như **Cloudflare Tunnel** hoặc **ngrok**:
+1. Trên Máy A, chạy `OGK-Server` cổng `8443` và trỏ một HTTPS Tunnel có chứng chỉ hợp lệ như **Cloudflare Tunnel** hoặc **ngrok**:
    ```bash
    # Ví dụ dùng Cloudflare Tunnel (tạo URL https://xxxx.trycloudflare.com tự động có SSL chuẩn)
    cloudflared tunnel --url https://127.0.0.1:8443 --no-tls-verify
    ```
 2. Dùng URL `https://xxxx.trycloudflare.com` thay cho `https://192.168.1.50:8443` ở cả:
    - **App Phụ huynh** (URL OGK-Server)
-   - **Máy của Trẻ (`-ServerUrl "https://xxxx.trycloudflare.com" -StrictSsl`)**
+   - **Máy của Trẻ** (`.\scripts\install_child_agent_windows.ps1 -ServerUrl "https://xxxx.trycloudflare.com" -LocalToken "ogk-local-dev-token"`, giữ xác thực SSL chuẩn)
 3. Thêm origin của Frontend vào `OGK_CORS_ORIGINS` trong `backend/.env` trên Máy A nếu Phụ huynh truy cập từ domain web khác `localhost:3000`.
 
 ---
 
-### 2.5. Cài `OGK-Agent` thành Windows Service chạy ngầm quyền `SYSTEM` (triển khai thật trên Máy B)
-Sau khi đã ghép đôi thành công ở bước 2.3 (thông tin token đã nằm trong `C:\ProgramData\OGK-Agent\agent_cache.db`), tắt tiến trình `run-local` và chạy PowerShell với quyền **Administrator**:
-
-```powershell
-cd C:\duong-dan-toi-du-an\backend
-.venv\Scripts\Activate.ps1
-
-# Khuyên dùng script cài đặt tự động (cài ACL ProgramData, Windows Service SYSTEM, bật DNS 127.0.0.1 & tắt DoH):
-.\scripts\install_child_agent_windows.ps1 -ServerUrl "https://192.168.1.50:8443" -LocalToken "token-may-tre-bi-mat"
-
-# Hoặc tự ghi cấu hình cố định vào backend\.env rồi cài service:
-# OGK_AGENT_SERVER_URL=https://192.168.1.50:8443
-# OGK_LOCAL_TOKEN=token-may-tre-bi-mat
-# OGK_CA_CERT_PATH=C:\duong-dan-toi-cert.pem   (hoặc OGK_SERVER_CERT_SHA256=<pin>)
-# python -m ogk_agent.windows_service --startup auto install
-# python -m ogk_agent.windows_service start
-```
-Từ lúc này, mỗi khi Máy B khởi động Windows, `OGKAgentService` tự chạy ngầm dưới tài khoản `LocalSystem`, bảo vệ policy kể cả khi trẻ tắt mạng (áp dụng `fail-open` sau 3 ngày), tự chuyển DNS sang `127.0.0.1` + tắt DoH (và khôi phục nguyên trạng khi chạy `.\scripts\uninstall_child_agent_windows.ps1`), giữ `http://localhost:3000` luôn mở được cho giao diện **Máy của Trẻ**.
+### 2.5. Quản lý, kiểm tra log & gỡ cài đặt trên Máy B (Windows)
+- **Xem log hoạt động / chẩn đoán lỗi Agent:**
+  ```powershell
+  Get-Content "$env:ProgramData\OGK-Agent\logs\agent_service.log" -Tail 50
+  ```
+- **Kiểm tra Agent và UI `localhost:3000` đang chạy ngầm:**
+  ```powershell
+  Invoke-RestMethod http://127.0.0.1:17890/health
+  Invoke-RestMethod http://127.0.0.1:3000/healthz
+  ```
+- **Gỡ cài đặt hoàn toàn & khôi phục nguyên trạng DNS + DoH gốc (Administrator PowerShell):**
+  ```powershell
+  cd C:\duong-dan-toi-du-an\backend
+  .\scripts\uninstall_child_agent_windows.ps1
+  # Thêm -RemoveData nếu muốn xóa luôn ProgramData\OGK-Agent và file .env:
+  # .\scripts\uninstall_child_agent_windows.ps1 -RemoveData
+  ```
+Từ lúc cài xong cho đến khi gỡ bỏ, mỗi khi Máy B khởi động Windows, `OGK-Agent` (`SYSTEM`) và giao diện `http://localhost:3000/?mode=agent` tự chạy ngầm, bảo vệ policy kể cả khi trẻ tắt mạng (`fail-open` sau 3 ngày), và khôi phục sạch DNS cũ khi gỡ cài đặt.
 
 ---
 
 ## Kiểm tra nhanh kết nối giữa 2 máy đã thông suốt chưa
 
-1. **Test Xin–Duyệt (Máy B → Máy A)**: Trên Máy B, bấm **Xin thêm giờ** → gửi lý do. Ngay lập tức ở tab **Yêu cầu** trên App Phụ huynh (Máy A) sẽ hiện lời xin mới qua WebSocket; khi Phụ huynh bấm **Duyệt**, `OGK-Agent` trên Máy B cập nhật lại đồng hồ đếm ngược.
-2. **Test Lệnh khẩn `< 5s` (Máy A → Máy B)**: Trên App Phụ huynh (Máy A), bấm **Khóa máy ngay**, **Mở khóa**, hoặc **`+15 phút`** (ở Tổng quan hoặc **Điều khiển từ xa**) → lệnh đẩy qua WebSocket xuống Máy B trong dưới 5 giây, đồng hồ đếm ngược trên Máy B cập nhật ngay và khi khóa máy trẻ vẫn mở được `http://localhost:3000` để xem màn hình khóa + xin thêm giờ.
+1. **Test trạng thái Online / Offline thật**: Khi Agent trên Máy B đang chạy và đã ghép đôi, App Phụ huynh hiện **Online**; khi dừng/gỡ Agent trên Máy B (`uninstall_child_agent_windows.ps1` hoặc tắt máy), App Phụ huynh chuyển sang **Offline**.
+2. **Test Xin–Duyệt (Máy B → Máy A)**: Trên Máy B tại `http://localhost:3000/?mode=agent`, bấm **Xin thêm giờ** → gửi lý do. Ngay lập tức ở tab **Yêu cầu** trên App Phụ huynh (Máy A) sẽ hiện lời xin mới qua WebSocket; khi Phụ huynh bấm **Duyệt**, `OGK-Agent` trên Máy B cập nhật lại đồng hồ đếm ngược.
+3. **Test Lệnh khẩn `< 5s` (Máy A → Máy B)**: Trên App Phụ huynh (Máy A), bấm **Khóa máy ngay**, **Mở khóa**, hoặc **`+15 phút`** (ở Tổng quan hoặc **Điều khiển từ xa**) → lệnh đẩy qua WebSocket xuống Máy B trong dưới 5 giây, đồng hồ đếm ngược trên Máy B cập nhật ngay và khi khóa máy trẻ vẫn mở được `http://localhost:3000/?mode=agent` để xem màn hình khóa + xin thêm giờ.
+

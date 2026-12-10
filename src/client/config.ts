@@ -53,6 +53,14 @@ function readWindowRuntimeConfig(): OgkRuntimeConfig {
   return window.__OGK_CONFIG__ ?? {};
 }
 
+function parseDefaultMode(value: unknown): 'parent' | 'child' | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'child' || normalized === 'agent') return 'child';
+  if (normalized === 'parent') return 'parent';
+  return undefined;
+}
+
 function readEnvConfig(): OgkRuntimeConfig {
   const env = (import.meta.env ?? {}) as Record<string, string | undefined>;
   return {
@@ -63,6 +71,7 @@ function readEnvConfig(): OgkRuntimeConfig {
     deviceId: env.VITE_OGK_DEVICE_ID,
     useMock: env.VITE_USE_MOCK !== undefined ? parseBoolean(env.VITE_USE_MOCK, false) : undefined,
     timeoutMs: env.VITE_OGK_TIMEOUT_MS ? Number.parseInt(env.VITE_OGK_TIMEOUT_MS, 10) : undefined,
+    defaultMode: parseDefaultMode(env.VITE_OGK_DEFAULT_MODE),
   };
 }
 
@@ -113,6 +122,11 @@ export function resolveOgkConfig(initConfig?: OgkRuntimeConfig): OgkResolvedConf
       ? rawTimeout
       : 10000;
 
+  const defaultMode =
+    parseDefaultMode(initConfig?.defaultMode) ??
+    parseDefaultMode(runtimeCfg.defaultMode) ??
+    parseDefaultMode(envCfg.defaultMode);
+
   return {
     agentPort,
     agentBaseUrl: `http://127.0.0.1:${agentPort}`,
@@ -123,5 +137,6 @@ export function resolveOgkConfig(initConfig?: OgkRuntimeConfig): OgkResolvedConf
     deviceId,
     useMock,
     timeoutMs,
+    defaultMode,
   };
 }

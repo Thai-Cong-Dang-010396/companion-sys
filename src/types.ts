@@ -13,7 +13,12 @@ export type WebPolicy = 'block' | 'limit' | 'allow';
 
 export type AgeTierId = '6-8' | '9-11' | '12-14';
 
-export type AppCategory = 'Học tập' | 'Trình duyệt' | 'Giải trí' | 'Game';
+export type AppCategory =
+  | 'Học tập'
+  | 'Trình duyệt'
+  | 'Giải trí'
+  | 'Game'
+  | 'Khác';
 
 export type WarningLevel = 10 | 5 | 1 | 0;
 
@@ -66,7 +71,7 @@ export interface AppRule {
   category: AppCategory;
   scheduleText: string;
   enabled: boolean;
-  iconType: 'math' | 'browser' | 'video' | 'game' | 'chat';
+  iconType: 'math' | 'browser' | 'video' | 'game' | 'chat' | 'other';
   executableNames?: string[];
   sha256Hashes?: string[];
   executablePaths?: string[];

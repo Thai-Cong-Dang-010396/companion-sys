@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  AppWindow,
   Clapperboard,
   Coffee,
   Gamepad2,
@@ -17,7 +18,7 @@ export function AppIconTile({
   type,
   size = 'md',
 }: {
-  type: 'math' | 'browser' | 'video' | 'game' | 'chat';
+  type: 'math' | 'browser' | 'video' | 'game' | 'chat' | 'other';
   size?: 'sm' | 'md';
 }) {
   const dim = size === 'sm' ? 'w-9 h-9 rounded-xl' : 'w-11 h-11 rounded-xl';
@@ -70,6 +71,14 @@ export function AppIconTile({
           className={`${dim} bg-gradient-to-br from-[#F43F5E] to-[#E11D48] text-white flex items-center justify-center shrink-0 shadow-[0_3px_10px_-2px_rgba(225,29,72,0.35)]`}
         >
           <MessageCircle className="w-5 h-5 stroke-[1.9] fill-white/90" />
+        </div>
+      );
+    case 'other':
+      return (
+        <div
+          className={`${dim} bg-gradient-to-br from-[#64748B] to-[#475569] text-white flex items-center justify-center shrink-0 shadow-[0_3px_10px_-2px_rgba(71,85,105,0.35)]`}
+        >
+          <AppWindow className="w-5 h-5 stroke-[1.9]" />
         </div>
       );
   }

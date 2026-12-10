@@ -117,6 +117,7 @@ export class OgkMockAdapter {
     'Trình duyệt': 25 * 60,
     'Giải trí': 20 * 60,
     Game: 15 * 60,
+    Khác: 0,
   };
 
   constructor(eventSink?: MockEventSink) {
@@ -183,6 +184,13 @@ export class OgkMockAdapter {
         dailyLimitMinutes: 45,
         usedSecondsToday: this.categorySeconds.Game,
         usedMinutesToday: Math.floor(this.categorySeconds.Game / 60),
+        locked: false,
+      },
+      {
+        category: 'Khác',
+        dailyLimitMinutes: null,
+        usedSecondsToday: this.categorySeconds['Khác'],
+        usedMinutesToday: Math.floor(this.categorySeconds['Khác'] / 60),
         locked: false,
       },
     ];
@@ -550,6 +558,7 @@ export class OgkMockAdapter {
         'Trình duyệt': 0,
         'Giải trí': 0,
         Game: 0,
+        Khác: 0,
       };
       this.lastTickPerfMs = nowPerf;
       this.tickRemainderMs = 0;
@@ -663,6 +672,7 @@ export class OgkMockAdapter {
       'Trình duyệt': 25 * 60,
       'Giải trí': 20 * 60,
       Game: 15 * 60,
+      Khác: 0,
     };
     this.state = this.createInitialState();
     this.seedChildrenAndDevices();
@@ -978,6 +988,7 @@ export class OgkMockAdapter {
       'Trình duyệt': 0,
       'Giải trí': 0,
       Game: 0,
+      Khác: 0,
     };
     this.syncCategoryBudgetState();
     this.state.weeklyUsage = (this.state.weeklyUsage ?? []).map((d) => ({
@@ -1099,6 +1110,7 @@ export class OgkMockAdapter {
       'Trình duyệt': 'browser',
       'Giải trí': 'video',
       Game: 'game',
+      Khác: 'other',
     };
     this.state.apps = this.state.apps.map((app) => {
       if (app.id !== appId) return app;
@@ -1723,6 +1735,7 @@ export class OgkMockAdapter {
           'Trình duyệt': 0,
           'Giải trí': 0,
           Game: 0,
+          Khác: 0,
         };
         this.state.usedMinutesToday = 0;
         this.state.quotaLocked = false;

@@ -246,7 +246,7 @@ def classify_discovered_app(
         return "Giải trí", "chat"
     if any(tok in hay for tok in _VIDEO_TOKENS) or "audio" in hay or "video" in hay:
         return "Giải trí", "video"
-    return "Giải trí", "video"
+    return "Khác", "other"
 
 
 def _is_noisy_executable(
@@ -892,7 +892,7 @@ def detect_active_category(
                 matched_categories.add(app.category)
                 break
 
-    for priority in ("Game", "Giải trí", "Trình duyệt", "Học tập"):
+    for priority in ("Game", "Giải trí", "Trình duyệt", "Học tập", "Khác"):
         if priority in matched_categories:
             return priority  # type: ignore[return-value]
     return None
@@ -1166,7 +1166,7 @@ def scan_and_enforce_processes(
         if b.locked:
             locked_cats.add(b.category)
     if device_locked:
-        locked_cats.update({"Học tập", "Trình duyệt", "Giải trí", "Game"})
+        locked_cats.update({"Học tập", "Trình duyệt", "Giải trí", "Game", "Khác"})
 
     running: list[str] = []
     blocked_detected: list[str] = []

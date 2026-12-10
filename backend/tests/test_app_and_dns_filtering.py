@@ -1285,6 +1285,97 @@ class TestStrictDeviceLockdown(unittest.TestCase):
             self.assertTrue(store.record_blocked_popup(lock_pop_1))
             self.assertFalse(store.record_blocked_popup(lock_pop_2))
 
+    def test_uncategorized_discovered_apps_default_to_khac_and_unblocked(self) -> None:
+        from ogk_agent.local_store import AgentLocalStore
+        from ogk_agent.process_monitor import (
+            classify_discovered_app,
+            discover_installed_and_running_apps,
+        )
+        from ogk_shared.schemas import AgeTierId, AppRuleSchema, PolicyBundleSchema, utc_iso
+
+        self.assertEqual(
+            classify_discovered_app("7-Zip File Manager", "7zFM.exe"),
+            ("Khác", "other"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            util_bin = root / "myutility.exe"
+            util_bin.write_bytes(b"CUSTOM-UTIL-BIN" * 8)
+            util_bin.chmod(0o755)
+
+            discovered = discover_installed_and_running_apps(
+                extra_search_dirs=[root],
+                process_iter_fn=lambda _attrs: [],
+            )
+            by_exe = {d["executableName"]: d for d in discovered}
+            self.assertIn("myutility.exe", by_exe)
+            self.assertEqual(by_exe["myutility.exe"]["category"], "Khác")
+            self.assertEqual(by_exe["myutility.exe"]["iconType"], "other")
+
+            store = AgentLocalStore(root / "agent_khac.db")
+            legacy_policy = PolicyBundleSchema(
+                deviceId="pc-khac",
+                policyVersion=1,
+                childName="An",
+                childAge=10,
+                deviceName="PC-Khac",
+                consentDate="03/12/2026",
+                ageTier=AgeTierId.AGE_9_11,
+                dailyLimitMinutes=90,
+                bonusMinutes=0,
+                entertainmentRemaining=30,
+                limitPausedToday=False,
+                lockedByParent=False,
+                safeSearchEnabled=True,
+                apps=[
+                    AppRuleSchema(
+                        id="os-myutility",
+                        name="myutility",
+                        verification="SHA-256",
+                        category="Giải trí",
+                        scheduleText="Đang cho phép (từ máy trẻ)",
+                        enabled=True,
+                        iconType="video",
+                        executableNames=["myutility.exe"],
+                        sha256Hashes=[],
+                        source="os_discovery",
+                    )
+                ],
+                webCategories=[],
+                updatedAt=utc_iso(),
+            )
+            store.save_policy(legacy_policy, signature_valid=True)
+
+            merged = store.merge_discovered_apps(discovered)
+            util_rule = next(r for r in merged if "myutility.exe" in r.executableNames)
+            self.assertEqual(util_rule.category, "Khác")
+            self.assertEqual(util_rule.iconType, "other")
+            self.assertTrue(util_rule.enabled)
+
+            # Parent custom override must survive subsequent OS rescans
+            custom_policy = legacy_policy.model_copy(
+                update={
+                    "policyVersion": 2,
+                    "apps": [
+                        util_rule.model_copy(
+                            update={
+                                "category": "Học tập",
+                                "iconType": "math",
+                                "enabled": False,
+                                "source": "parent_custom",
+                            }
+                        )
+                    ],
+                }
+            )
+            store.save_policy(custom_policy, signature_valid=True)
+            merged_custom = store.merge_discovered_apps(discovered)
+            custom_rule = next(r for r in merged_custom if "myutility.exe" in r.executableNames)
+            self.assertEqual(custom_rule.category, "Học tập")
+            self.assertFalse(custom_rule.enabled)
+            self.assertEqual(custom_rule.source, "parent_custom")
+
 
 if __name__ == "__main__":
     unittest.main()

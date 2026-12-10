@@ -45,6 +45,8 @@ export interface OgkRuntimeConfig {
   useMock?: boolean;
   /** Request timeout in milliseconds */
   timeoutMs?: number;
+  /** Optional initial UI mode ('parent' or 'child'/'agent') */
+  defaultMode?: 'parent' | 'child' | 'agent';
 }
 
 export interface OgkResolvedConfig {
@@ -57,6 +59,7 @@ export interface OgkResolvedConfig {
   deviceId: string;
   useMock: boolean;
   timeoutMs: number;
+  defaultMode?: 'parent' | 'child';
 }
 
 export type WebSocketStatus =
@@ -72,7 +75,7 @@ export interface TopWeeklyAppItem {
   name: string;
   category: string;
   duration: string;
-  iconType: 'math' | 'browser' | 'video' | 'game' | 'chat';
+  iconType: 'math' | 'browser' | 'video' | 'game' | 'chat' | 'other';
 }
 
 export interface CategoryDistributionItem {
@@ -412,7 +415,7 @@ export interface AgentAllowedCategory {
   subtitle: string;
   statusLabel: string;
   statusTone: 'open' | 'warning' | 'closed';
-  iconType: 'math' | 'browser' | 'video' | 'game' | 'chat';
+  iconType: 'math' | 'browser' | 'video' | 'game' | 'chat' | 'other';
 }
 
 export interface AgentBlockReason {

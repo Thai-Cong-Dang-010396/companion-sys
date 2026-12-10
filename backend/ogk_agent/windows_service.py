@@ -3,15 +3,22 @@ from __future__ import annotations
 import asyncio
 import atexit
 import logging
+import os
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
 
 import uvicorn
 
-from ogk_agent.config import AgentSettings, get_agent_settings
+from ogk_agent.config import AgentSettings, default_agent_data_dir, get_agent_settings
 from ogk_agent.dns_proxy import LocalDnsProxyServer
 from ogk_agent.local_api import create_agent_local_app
 from ogk_agent.local_store import AgentLocalStore, new_idempotency_key
@@ -35,6 +42,33 @@ FORBIDDEN_STEALTH_FLAGS = frozenset(
 )
 
 _RESTORE_LOCK = threading.Lock()
+
+
+def _configure_service_logging() -> Path | None:
+    log_file: Path | None = None
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        log_dir = default_agent_data_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "agent_service.log"
+        handlers.append(
+            RotatingFileHandler(
+                log_file,
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+        )
+    except Exception:
+        pass
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=handlers,
+        force=True,
+    )
+    return log_file
 
 
 def _safe_restore_system_dns(
@@ -252,10 +286,11 @@ async def _run_agent_runtime() -> None:
 
 def run_foreground() -> None:
     enable_windows_vt_console()
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    try:
+        os.chdir(str(_BACKEND_ROOT))
+    except OSError:
+        pass
+    _configure_service_logging()
     try:
         asyncio.run(_run_agent_runtime())
     except KeyboardInterrupt:
@@ -280,6 +315,23 @@ def run_uninstall_cli(*, remove_data: bool = False) -> dict:
                     [sys.executable, "-m", "ogk_agent.windows_service", subcmd],
                     capture_output=True,
                     timeout=15.0,
+                )
+            except Exception:
+                pass
+        for task_name in ("OGKAgentServiceTask", "OGKChildUI"):
+            try:
+                subprocess.run(
+                    ["schtasks.exe", "/End", "/TN", task_name],
+                    capture_output=True,
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+            try:
+                subprocess.run(
+                    ["schtasks.exe", "/Delete", "/TN", task_name, "/F"],
+                    capture_output=True,
+                    timeout=10.0,
                 )
             except Exception:
                 pass
@@ -360,16 +412,43 @@ if sys.platform == "win32":
             win32event.SetEvent(self.hWaitStop)
 
         def SvcDoRun(self) -> None:
+            _configure_service_logging()
+            try:
+                os.chdir(str(_BACKEND_ROOT))
+            except OSError:
+                pass
             servicemanager.LogMsg(
                 servicemanager.EVENTLOG_INFORMATION_TYPE,
                 servicemanager.PYS_SERVICE_STARTED,
                 (self._svc_name_, ""),
             )
-            self._run_service_loop()
+            try:
+                self._run_service_loop()
+            except Exception as exc:
+                logger.exception("OGKAgentService failed in SvcDoRun: %s", exc)
+                try:
+                    servicemanager.LogErrorMsg(
+                        f"OGKAgentService failed in SvcDoRun: {exc!r}"
+                    )
+                except Exception:
+                    pass
+                raise
 
         def _run_service_loop(self) -> None:
+            _configure_service_logging()
+            try:
+                os.chdir(str(_BACKEND_ROOT))
+            except OSError:
+                pass
             settings = get_agent_settings()
             self._settings = settings
+            logger.info(
+                "Starting OGKAgentService (host=%s, port=%s, server=%s, tokenConfigured=%s)",
+                settings.resolved_host,
+                settings.port,
+                settings.server_url,
+                bool(settings.local_token.strip()),
+            )
             enforce_anti_stealth_and_privileges(settings)
             store = AgentLocalStore(
                 settings.resolved_db_path,
@@ -438,9 +517,20 @@ if sys.platform == "win32":
                 install_windows_proactor_exception_filter(self._loop)
                 try:
                     self._loop.run_until_complete(_service_main())
+                except Exception as exc:
+                    logger.exception("OGKAgentService runtime crashed: %s", exc)
+                    try:
+                        servicemanager.LogErrorMsg(
+                            f"OGKAgentService runtime crashed: {exc!r}"
+                        )
+                    except Exception:
+                        pass
                 finally:
+                    if self._worker:
+                        self._worker.stop()
                     self._loop.close()
                     store.close()
+                    win32event.SetEvent(self.hWaitStop)
 
             thread = threading.Thread(target=_runner, daemon=True)
             thread.start()

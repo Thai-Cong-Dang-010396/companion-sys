@@ -166,26 +166,6 @@ export function ChildAgent({
   const [completingTaskId, setCompletingTaskId] = useState<string | null>(null);
   const [demoDrawerOpen, setDemoDrawerOpen] = useState<boolean>(false);
   const [demoBusy, setDemoBusy] = useState<boolean>(false);
-  const [rescanningApps, setRescanningApps] = useState<boolean>(false);
-  const [rescanNotice, setRescanNotice] = useState<string | null>(null);
-
-  const handleRescanMachineApps = async () => {
-    if (rescanningApps) return;
-    setRescanningApps(true);
-    setRescanNotice(null);
-    try {
-      await client.agent.rescanApps();
-      await refreshStatus();
-      setRescanNotice('Đã cập nhật danh sách ứng dụng thực tế trên máy.');
-      window.setTimeout(() => setRescanNotice(null), 4000);
-    } catch (err) {
-      setRescanNotice(
-        formatFriendlySubmitError(err, client.getConfig().agentBaseUrl)
-      );
-    } finally {
-      setRescanningApps(false);
-    }
-  };
 
   const usedMinutesToday = status?.usedMinutesToday ?? 0;
   const dailyLimitMinutes = status?.dailyLimitMinutes ?? 120;
@@ -974,7 +954,10 @@ export function ChildAgent({
                     </div>
                     <p className="text-[13px] text-[#92400E] mt-0.5 leading-relaxed">
                       {connectionError ??
-                        `Không thể liên hệ dịch vụ cục bộ tại ${client.getConfig().agentBaseUrl}.`}
+                        `Không thể liên hệ dịch vụ cục bộ tại ${client.getConfig().agentBaseUrl}.`}{' '}
+                      Kiểm tra lại <span className="font-mono-num">X-OGK-Local-Token</span> hoặc chạy lại script{' '}
+                      <span className="font-mono-num">install_child_agent_windows.ps1</span> (Administrator) và xem log tại{' '}
+                      <span className="font-mono-num">%ProgramData%\OGK-Agent\logs\agent_service.log</span>.
                     </p>
                   </div>
                 </div>
@@ -1494,75 +1477,6 @@ export function ChildAgent({
                 )}
               </div>
             </div>
-
-            {/* Real OS-Discovered Applications on this Child Machine */}
-            {status && (status.apps ?? []).length > 0 && (
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="font-display text-[13px] font-bold tracking-wide text-[#102A43] uppercase">
-                    Ứng dụng trên máy này ({status.apps.length})
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={() => void handleRescanMachineApps()}
-                    disabled={rescanningApps}
-                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white hover:bg-[#F0FDFA] border border-[#CBD5E1] hover:border-[#0F766E] text-[#0F766E] text-[12px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    {rescanningApps ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    )}
-                    <span>Quét lại máy</span>
-                  </button>
-                </div>
-                {rescanNotice && (
-                  <div className="text-[12px] text-[#0F766E] bg-[#F0FDFA] border border-[#99F6E4] rounded-lg px-3 py-1.5">
-                    {rescanNotice}
-                  </div>
-                )}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  {status.apps.slice(0, 12).map((app) => (
-                    <div
-                      key={`child-app-${app.id}`}
-                      className="flex items-start justify-between gap-3 px-3.5 py-3 rounded-xl border border-[#E2E8F0] bg-white"
-                    >
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <AppIconTile type={app.iconType} size="sm" />
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold text-[13.5px] text-[#102A43] truncate">
-                              {app.name}
-                            </span>
-                            {app.runningNow && (
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[10.5px] font-semibold text-[#047857]">
-                                <span className="w-1.5 h-1.5 rounded-full bg-[#10B981]" />
-                                Đang chạy
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11.5px] text-[#64748B] font-mono-num truncate">
-                            {app.executableNames?.[0] || app.verification}
-                            {app.sha256Hashes?.[0]
-                              ? ` · SHA-256: ${app.sha256Hashes[0].slice(0, 8)}…`
-                              : ''}
-                          </div>
-                        </div>
-                      </div>
-                      <span
-                        className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 ${
-                          app.enabled
-                            ? 'bg-[#D1FAE5] text-[#065F46]'
-                            : 'bg-[#FFE4E6] text-[#BE123C]'
-                        }`}
-                      >
-                        {app.enabled ? 'Được dùng' : 'Đang chặn'}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
 
             {/* App & Web Block Reasons + Request Unblock */}
             {status && (
@@ -3091,7 +3005,7 @@ export function ChildAgent({
               <code className="font-mono-num bg-[#F1F5F9] px-1.5 py-0.5 rounded text-[#102A43]">
                 X-OGK-Local-Token
               </code>
-              .
+              {' '}(khớp với tham số <code className="font-mono-num bg-[#F1F5F9] px-1 py-0.5 rounded text-[#102A43]">-LocalToken</code> khi cài đặt).
             </p>
 
             <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2.5 flex items-center justify-between gap-3">

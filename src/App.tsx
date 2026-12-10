@@ -77,8 +77,29 @@ function formatParentApiError(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
+function resolveInitialAppMode(): AppMode {
+  if (typeof window !== 'undefined') {
+    const queryMode = new URLSearchParams(window.location.search)
+      .get('mode')
+      ?.trim()
+      .toLowerCase();
+    if (queryMode === 'child' || queryMode === 'agent') return 'child';
+    if (queryMode === 'parent') return 'parent';
+
+    const runtimeMode = window.__OGK_CONFIG__?.defaultMode
+      ?.trim()
+      .toLowerCase();
+    if (runtimeMode === 'child' || runtimeMode === 'agent') return 'child';
+    if (runtimeMode === 'parent') return 'parent';
+  }
+  const env = (import.meta.env ?? {}) as Record<string, string | undefined>;
+  const envMode = env.VITE_OGK_DEFAULT_MODE?.trim().toLowerCase();
+  if (envMode === 'child' || envMode === 'agent') return 'child';
+  return 'parent';
+}
+
 export default function App() {
-  const [mode, setMode] = useState<AppMode>('parent');
+  const [mode, setMode] = useState<AppMode>(resolveInitialAppMode);
   const [activeTab, setActiveTab] = useState<ParentTab>('overview');
   const [isConfigModalOpen, setIsConfigModalOpen] = useState<boolean>(false);
   const [isPairingModalOpen, setIsPairingModalOpen] = useState<boolean>(false);
@@ -388,15 +409,18 @@ export default function App() {
   );
 
   const syncParentState = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
       if (!isParentAuthenticated) {
         setParentSyncState('ready');
         setParentSyncError(null);
         return;
       }
 
-      setParentSyncState('loading');
-      setParentSyncError(null);
+      if (!silent) {
+        setParentSyncState('loading');
+        setParentSyncError(null);
+      }
 
       try {
         if (isMockMode) {
@@ -455,19 +479,22 @@ export default function App() {
         if (signal?.aborted) return;
         applySnapshot(snapshot);
         setParentSyncState('ready');
+        setParentSyncError(null);
       } catch (err) {
         if (signal?.aborted) return;
         if (handleParentUnauthorized(err)) {
           setParentSyncState('ready');
           return;
         }
-        setParentSyncState('error');
-        setParentSyncError(
-          formatParentApiError(
-            err,
-            'Không thể tải dữ liệu từ OGK-Server.'
-          )
-        );
+        if (!silent) {
+          setParentSyncState('error');
+          setParentSyncError(
+            formatParentApiError(
+              err,
+              'Không thể tải dữ liệu từ OGK-Server.'
+            )
+          );
+        }
       }
     },
     [
@@ -565,7 +592,7 @@ export default function App() {
       return;
     }
     const timer = window.setInterval(() => {
-      void syncParentState();
+      void syncParentState(undefined, { silent: true });
     }, 5000);
     return () => window.clearInterval(timer);
   }, [
@@ -577,6 +604,24 @@ export default function App() {
     hasSeedApps,
     syncParentState,
   ]);
+
+  // Periodically refresh real device Online/Offline presence & on window focus
+  useEffect(() => {
+    if (mode !== 'parent' || !isParentAuthenticated || isMockMode) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void syncParentState(undefined, { silent: true });
+    }, 20000);
+    const onFocus = () => {
+      void syncParentState(undefined, { silent: true });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [mode, isParentAuthenticated, isMockMode, syncParentState]);
 
   const activeAgeProfile =
     ageProfiles.find((p) => p.id === selectedAgeTier) ??
@@ -623,6 +668,7 @@ export default function App() {
       'Trình duyệt': 'browser',
       'Giải trí': 'video',
       Game: 'game',
+      Khác: 'other',
     };
     const isCategoryChange = Boolean(
       options?.category && target && options.category !== target.category

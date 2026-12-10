@@ -16,6 +16,9 @@ from ogk_shared.crypto_utils import (
 from ogk_shared.schemas import OfflineGraceMode
 
 
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
+
 def default_agent_data_dir() -> Path:
     if sys.platform == "win32":
         program_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
@@ -38,9 +41,39 @@ def default_agent_data_dir() -> Path:
     return Path.home() / ".local" / "share" / "ogk-agent"
 
 
+def resolve_agent_env_files() -> tuple[str, ...]:
+    """
+    Returns ordered .env candidate files (lowest -> highest priority) so Windows
+    SYSTEM services (whose default CWD is C:\\Windows\\System32) still load config.
+    """
+    candidates: list[Path] = [
+        _BACKEND_ROOT / ".env",
+        default_agent_data_dir() / ".env",
+        Path.cwd() / ".env",
+    ]
+    override_raw = os.environ.get("OGK_ENV_FILE", "").strip()
+    if override_raw:
+        candidates.append(Path(override_raw).expanduser())
+
+    seen: set[Path] = set()
+    existing: list[str] = []
+    for path in candidates:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if path.is_file():
+            existing.append(str(resolved))
+
+    return tuple(existing) if existing else (str(_BACKEND_ROOT / ".env"),)
+
+
 class AgentSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(_BACKEND_ROOT / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -125,12 +158,15 @@ class AgentSettings(BaseSettings):
     def _resolved_ca_cert_path(self) -> str | None:
         if self.ca_cert_path.strip():
             return str(Path(self.ca_cert_path).expanduser().resolve())
+        program_ca = default_agent_data_dir() / "server-ca.pem"
+        if program_ca.is_file():
+            return str(program_ca)
         from urllib.parse import urlparse
 
         parsed = urlparse(self.server_url)
         host = (parsed.hostname or "").strip().lower()
         if host in ("127.0.0.1", "localhost", "::1"):
-            local_dev_cert = Path(__file__).resolve().parents[1] / "certs" / "cert.pem"
+            local_dev_cert = _BACKEND_ROOT / "certs" / "cert.pem"
             if local_dev_cert.is_file():
                 return str(local_dev_cert)
         return None
@@ -170,4 +206,4 @@ class AgentSettings(BaseSettings):
 
 
 def get_agent_settings() -> AgentSettings:
-    return AgentSettings()
+    return AgentSettings(_env_file=resolve_agent_env_files())

@@ -47,6 +47,10 @@ class WebSocketHub:
             if bucket:
                 bucket.discard(websocket)
 
+    def has_agent(self, device_id: str) -> bool:
+        bucket = self._agent_sockets.get(device_id)
+        return bool(bucket)
+
     async def broadcast_to_parents(
         self, device_id: str, event_type: str, payload: Any
     ) -> int:

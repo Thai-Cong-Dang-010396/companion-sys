@@ -259,23 +259,21 @@ set OGK_LOCAL_TOKEN=your-local-agent-token
 python -m ogk_agent.windows_service run-local
 ```
 
-### D. Cài đặt & chạy Windows Service dưới quyền `SYSTEM` (`pywin32`)
-Chạy **Command Prompt / PowerShell với quyền Administrator** trên Windows 10/11:
+### D. Cài đặt chạy ngầm Windows Service (`SYSTEM`) + Giao diện `localhost:3000`
+Chạy **PowerShell với quyền Administrator** trên Windows 10/11:
 ```powershell
 cd C:\path\to\repo\backend
-.venv\Scripts\activate
+.venv\Scripts\Activate.ps1
 
-# 1. Cài đặt service với chế độ khởi động tự động (chạy mặc định dưới LocalSystem / NT AUTHORITY\SYSTEM)
-python -m ogk_agent.windows_service --startup auto install
+# Khuyên dùng: Tự cài OGKAgentService (SYSTEM, có fallback Task Scheduler),
+# chuyển DNS sang 127.0.0.1 + tắt DoH, kiểm tra /health + token và chạy ngầm http://localhost:3000/?mode=agent
+.\scripts\install_child_agent_windows.ps1 -ServerUrl "https://<IP-SERVER>:8443" -LocalToken "ogk-local-dev-token" -AllowInsecureDevSsl
+# (Hoặc truyền -CaCertPath "C:\path\cert.pem" nếu ghim chứng chỉ LAN; xem log tại %ProgramData%\OGK-Agent\logs\agent_service.log)
 
-# 2. Khởi động dịch vụ
-python -m ogk_agent.windows_service start
-
-# Kiểm tra trạng thái / dừng / gỡ bỏ khi cần:
-sc query OGKAgentService
-python -m ogk_agent.windows_service stop
-python -m ogk_agent.windows_service remove
+# Gỡ cài đặt hoàn toàn Agent + giao diện nền localhost:3000 và khôi phục DNS + DoH gốc:
+.\scripts\uninstall_child_agent_windows.ps1
 ```
+*(Nếu thao tác thủ công trực tiếp với `pywin32`: dùng `python -m ogk_agent.windows_service --startup auto install`, `start`, `stop`, `remove`, hoặc `sc query OGKAgentService`.)*
 
 ### E. Chạy bộ kiểm thử `pytest` cho toàn bộ vòng đời
 ```bash

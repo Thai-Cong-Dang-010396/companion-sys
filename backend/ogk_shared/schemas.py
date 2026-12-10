@@ -42,8 +42,8 @@ class AgentServiceStatus(str, Enum):
     OFFLINE = "offline"
 
 
-IconType = Literal["math", "browser", "video", "game", "chat"]
-AppCategory = Literal["Học tập", "Trình duyệt", "Giải trí", "Game"]
+IconType = Literal["math", "browser", "video", "game", "chat", "other"]
+AppCategory = Literal["Học tập", "Trình duyệt", "Giải trí", "Game", "Khác"]
 RemoteCommandType = Literal[
     "break_15",
     "pause_today",
@@ -147,6 +147,13 @@ def default_category_budgets() -> list[CategoryBudgetRuleSchema]:
             usedMinutesToday=0,
             locked=False,
         ),
+        CategoryBudgetRuleSchema(
+            category="Khác",
+            dailyLimitMinutes=None,
+            usedSecondsToday=0,
+            usedMinutesToday=0,
+            locked=False,
+        ),
     ]
 
 
@@ -193,8 +200,8 @@ class DiscoveredAppSchema(BaseModel):
     executableName: str
     executablePath: str | None = None
     sha256: str | None = None
-    category: AppCategory = "Giải trí"
-    iconType: IconType = "math"
+    category: AppCategory = "Khác"
+    iconType: IconType = "other"
     publisher: str = ""
     version: str = ""
     running: bool = False

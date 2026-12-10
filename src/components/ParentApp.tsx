@@ -224,6 +224,9 @@ function getDefaultAppBlockReason(app: AppRule): string {
   if (app.category === 'Trình duyệt') {
     return 'Tạm khóa trình duyệt ngoài giờ tự học để con tránh xao nhãng.';
   }
+  if (app.category === 'Khác') {
+    return 'Tạm khóa theo thỏa thuận gia đình, con có thể gửi lời xin mở lại khi cần dùng.';
+  }
   return 'Tạm khóa để con tập trung học tập, xong bài có thể gửi lời xin mở lại.';
 }
 
@@ -493,6 +496,7 @@ export function ParentApp({
     'Trình duyệt',
     'Giải trí',
     'Game',
+    'Khác',
   ];
   const [draftBudgets, setDraftBudgets] = useState<
     Record<AppCategory, { unlimited: boolean; minutes: string }>
@@ -501,6 +505,7 @@ export function ParentApp({
     'Trình duyệt': { unlimited: false, minutes: '120' },
     'Giải trí': { unlimited: false, minutes: '60' },
     Game: { unlimited: false, minutes: '45' },
+    Khác: { unlimited: true, minutes: '120' },
   });
   const [budgetsDirty, setBudgetsDirty] = useState<boolean>(false);
 
@@ -511,6 +516,7 @@ export function ParentApp({
       'Trình duyệt': { unlimited: false, minutes: '120' },
       'Giải trí': { unlimited: false, minutes: '60' },
       Game: { unlimited: false, minutes: '45' },
+      Khác: { unlimited: true, minutes: '120' },
     };
     for (const b of categoryBudgets) {
       if (DEFAULT_BUDGET_CATS.includes(b.category)) {
@@ -1820,11 +1826,11 @@ export function ParentApp({
                   Ứng dụng &amp; Khung giờ
                 </h2>
                 <p className="text-[14px] text-[#475569] mt-1 max-w-2xl leading-relaxed">
-                  Tự động quét ứng dụng đã cài đặt trên máy trẻ (bỏ qua ứng dụng thuộc hệ điều hành), gắn mác theo 4 nhóm{' '}
+                  Tự động quét ứng dụng đã cài đặt trên máy trẻ (bỏ qua ứng dụng thuộc hệ điều hành), gắn mác theo 4 nhóm chính{' '}
                   <strong className="font-semibold text-[#102A43]">
                     Học tập, Trình duyệt, Giải trí, Game
                   </strong>{' '}
-                  và nhận diện theo đường dẫn + mã SHA-256. Phụ huynh có thể đổi nhóm của từng ứng dụng cho phù hợp.
+                  và tự gắn mác <strong className="font-semibold text-[#102A43]">Khác</strong> (mở chặn mặc định) cho các ứng dụng còn lại. Phụ huynh có thể đổi nhóm của từng ứng dụng cho phù hợp.
                 </p>
               </div>
 
@@ -1846,7 +1852,7 @@ export function ParentApp({
                   </button>
                 )}
                 <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-white border border-[#DFEAEE]">
-                  {['Tất cả', 'Học tập', 'Trình duyệt', 'Giải trí', 'Game'].map(
+                  {['Tất cả', 'Học tập', 'Trình duyệt', 'Giải trí', 'Game', 'Khác'].map(
                     (cat) => (
                       <button
                         key={cat}
@@ -1875,7 +1881,9 @@ export function ParentApp({
                     ? 'bg-[#E0F2FE] text-[#0369A1]'
                     : app.category === 'Giải trí'
                     ? 'bg-[#FEF3C7] text-[#B45309]'
-                    : 'bg-[#E0E7FF] text-[#4338CA]';
+                    : app.category === 'Game'
+                    ? 'bg-[#E0E7FF] text-[#4338CA]'
+                    : 'bg-[#F1F5F9] text-[#475569]';
 
                 return (
                   <div
@@ -1966,7 +1974,7 @@ export function ParentApp({
                         }}
                         className={`px-3 py-1 rounded-full text-[12px] font-semibold cursor-pointer border border-black/10 focus:outline-none focus:ring-2 focus:ring-[#0F766E]/30 disabled:opacity-60 ${badgeStyle}`}
                       >
-                        {(['Học tập', 'Trình duyệt', 'Giải trí', 'Game'] as AppCategory[]).map(
+                        {(['Học tập', 'Trình duyệt', 'Giải trí', 'Game', 'Khác'] as AppCategory[]).map(
                           (catOpt) => (
                             <option
                               key={catOpt}
@@ -2090,7 +2098,7 @@ export function ParentApp({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                {(['Học tập', 'Trình duyệt', 'Giải trí', 'Game'] as AppCategory[]).map(
+                {(['Học tập', 'Trình duyệt', 'Giải trí', 'Game', 'Khác'] as AppCategory[]).map(
                   (cat) => {
                     const liveRule = categoryBudgets.find(
                       (b) => b.category === cat
@@ -2207,7 +2215,7 @@ export function ParentApp({
                   disabled={pendingActionKey === 'category-budgets'}
                   onClick={async () => {
                     const payload: CategoryBudgetInput[] = (
-                      ['Học tập', 'Trình duyệt', 'Giải trí', 'Game'] as AppCategory[]
+                      ['Học tập', 'Trình duyệt', 'Giải trí', 'Game', 'Khác'] as AppCategory[]
                     ).map((cat) => {
                       const d = draftBudgets[cat];
                       const parsed = Number.parseInt(d.minutes, 10);

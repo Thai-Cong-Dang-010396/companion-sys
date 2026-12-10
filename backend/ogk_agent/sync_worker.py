@@ -512,8 +512,8 @@ class AgentSyncWorker:
                 executableName=str(item["executableName"]),
                 executablePath=item.get("executablePath"),
                 sha256=item.get("sha256"),
-                category=item.get("category") or "Giải trí",
-                iconType=item.get("iconType") or "math",
+                category=item.get("category") or "Khác",
+                iconType=item.get("iconType") or "other",
                 publisher=str(item.get("publisher") or ""),
                 version=str(item.get("version") or ""),
                 running=bool(item.get("running"))

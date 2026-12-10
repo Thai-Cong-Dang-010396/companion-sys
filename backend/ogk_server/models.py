@@ -126,7 +126,7 @@ class Device(Base):
     quota_locked: Mapped[bool] = mapped_column(Boolean, default=False)
     safe_search_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     policy_version: Mapped[int] = mapped_column(Integer, default=1)
-    online: Mapped[bool] = mapped_column(Boolean, default=True)
+    online: Mapped[bool] = mapped_column(Boolean, default=False)
     grace_expired: Mapped[bool] = mapped_column(Boolean, default=False)
     last_seen_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

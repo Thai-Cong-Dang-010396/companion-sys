@@ -73,3 +73,55 @@ async def test_heartbeat_60s_detects_policy_mismatch_and_updates_sqlite_cache(
     assert cached_policy.policyVersion == 2
     puzzle_rule = next(a for a in cached_policy.apps if a.id == "app-puzzle")
     assert puzzle_rule.enabled is False
+
+
+def test_agent_online_turns_offline_when_disconnected_and_stale(
+    server_client: TestClient,
+    parent_headers: dict[str, str],
+    db_manager,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from ogk_server.models import Device
+    from ogk_server.services import build_state_snapshot
+    from ogk_server.ws_hub import WsConnectionHub
+
+    paired = _enroll_test_device(server_client, parent_headers)
+    device_id = paired["deviceId"]
+
+    with db_manager.session() as db:
+        dev = db.get(Device, device_id)
+        assert dev is not None
+        dev.online = True
+        dev.last_seen_at = datetime.now(timezone.utc) - timedelta(seconds=180)
+        db.commit()
+
+        hub = WsConnectionHub()
+        snap = build_state_snapshot(db, dev, ws_hub=hub)
+        assert snap.agentOnline is False
+        assert snap.deviceInfo is not None
+        assert snap.deviceInfo.online is False
+
+
+def test_agent_settings_loads_env_file_when_cwd_is_system32_like(
+    tmp_path, monkeypatch
+) -> None:
+    from ogk_agent.config import get_agent_settings
+
+    env_file = tmp_path / "agent.env"
+    env_file.write_text(
+        "OGK_LOCAL_TOKEN=token-from-programdata\n"
+        "OGK_AGENT_SERVER_URL=https://192.168.0.104:8443\n",
+        encoding="utf-8",
+    )
+    other_cwd = tmp_path / "fake_system32"
+    other_cwd.mkdir()
+
+    monkeypatch.setenv("OGK_ENV_FILE", str(env_file))
+    monkeypatch.delenv("OGK_LOCAL_TOKEN", raising=False)
+    monkeypatch.delenv("OGK_AGENT_SERVER_URL", raising=False)
+    monkeypatch.chdir(other_cwd)
+
+    loaded = get_agent_settings()
+    assert loaded.local_token == "token-from-programdata"
+    assert loaded.server_url == "https://192.168.0.104:8443"
+

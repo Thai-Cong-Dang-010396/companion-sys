@@ -1656,8 +1656,33 @@ class AgentLocalStore:
                         )
                     )
                     next_name = display_name if was_seed else matched.name
-                    next_cat = item.get("category") if was_seed else matched.category
-                    next_icon = item.get("iconType") if was_seed else matched.iconType
+                    auto_reclassify = (
+                        was_seed
+                        or (
+                            matched.source == "os_discovery"
+                            and matched.enabled
+                            and matched.blockReason is None
+                        )
+                    )
+                    next_cat = (
+                        (item.get("category") or "Khác")
+                        if auto_reclassify
+                        else matched.category
+                    )
+                    next_icon = (
+                        (item.get("iconType") or "other")
+                        if auto_reclassify
+                        else matched.iconType
+                    )
+                    next_enabled = (
+                        True
+                        if (
+                            next_cat == "Khác"
+                            and matched.source != "parent_custom"
+                            and matched.blockReason is None
+                        )
+                        else matched.enabled
+                    )
                     next_source = (
                         "parent_custom"
                         if matched.source == "parent_custom"
@@ -1665,7 +1690,7 @@ class AgentLocalStore:
                     )
                     next_sched = (
                         matched.blockDurationLabel or matched.scheduleText
-                        if not matched.enabled
+                        if not next_enabled
                         else (
                             "Đang chạy trên máy trẻ"
                             if is_running
@@ -1678,6 +1703,7 @@ class AgentLocalStore:
                                 "name": next_name,
                                 "category": next_cat,
                                 "iconType": next_icon,
+                                "enabled": next_enabled,
                                 "executableNames": exes,
                                 "sha256Hashes": hashes,
                                 "executablePaths": paths,
@@ -1698,14 +1724,14 @@ class AgentLocalStore:
                             id=app_id,
                             name=display_name,
                             verification=_build_verification(exe_path, exe_name, sha),
-                            category=item.get("category") or "Giải trí",
+                            category=item.get("category") or "Khác",
                             scheduleText=(
                                 "Đang chạy trên máy trẻ"
                                 if is_running
                                 else "Đã cài trên máy trẻ"
                             ),
                             enabled=True,
-                            iconType=item.get("iconType") or "math",
+                            iconType=item.get("iconType") or "other",
                             executableNames=[exe_name],
                             sha256Hashes=[sha] if sha else [],
                             executablePaths=[exe_path] if exe_path else [],

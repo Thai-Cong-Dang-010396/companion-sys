@@ -590,7 +590,7 @@ def create_agent_local_app(
         category = payload.get("category")
         cat_val: AppCategory | None = (
             category
-            if category in ("Học tập", "Trình duyệt", "Giải trí", "Game")
+            if category in ("Học tập", "Trình duyệt", "Giải trí", "Game", "Khác")
             else None
         )
         res = local_store.simulate_demo_state(
