@@ -119,6 +119,9 @@ class AgentSyncWorker:
         self._stop_event: asyncio.Event | None = None
         self._wake_event: asyncio.Event | None = None
         self._last_dialog_shown: dict[tuple[str, str], float] = {}
+        self._last_any_dialog_mono: float = -1e9
+        self._seen_blocked_pids: set[tuple[str, int]] = set()
+        self._enforce_lock: asyncio.Lock | None = None
         self._cached_discovered_apps: list[dict[str, Any]] = []
         self._last_discovery_mono: float = -1e9
         self._force_rescan_next: bool = False
@@ -809,72 +812,106 @@ class AgentSyncWorker:
             _retention_loop(),
         )
 
+    def _get_enforce_lock(self) -> asyncio.Lock:
+        if self._enforce_lock is None:
+            self._enforce_lock = asyncio.Lock()
+        return self._enforce_lock
+
     async def _enforce_processes_once(self, enforce_strict: bool):
-        policy = self.store.get_policy()
-        state = self.store.get_state_row()
-        device_locked = (
-            bool(state.get("locked_by_parent"))
-            or bool(state.get("quota_locked"))
-            or bool(state.get("schedule_locked"))
-        ) and not bool(policy.limitPausedToday)
-        proc_report = await asyncio.to_thread(
-            scan_and_enforce_processes,
-            policy,
-            enforce_strict=enforce_strict,
-            allow_kill=self.settings.enforce_process_kill,
-            device_locked=device_locked,
-        )
-        for ev in proc_report.matched_events:
-            popup = BlockedProcessPopupSchema(
-                id=f"pop-{new_idempotency_key('pop')[:10]}",
-                appId=str(ev.get("appId") or "app"),
-                appName=str(ev.get("appName") or ev.get("processName") or "Ứng dụng"),
-                processName=str(ev.get("processName") or ""),
-                executablePath=ev.get("executablePath"),
-                matchedBy=ev.get("matchedBy") or "process_name",  # type: ignore[arg-type]
-                matchedSha256=ev.get("matchedSha256"),
-                pid=ev.get("pid"),
-                reason=str(ev.get("reason") or "Ứng dụng tạm bị chặn theo thỏa thuận gia đình."),
-                durationLabel=ev.get("durationLabel"),
-                occurredAt=utc_iso(),
-                terminated=bool(ev.get("terminated")),
-                acknowledged=False,
+        async with self._get_enforce_lock():
+            policy = self.store.get_policy()
+            state = self.store.get_state_row()
+            device_locked = (
+                bool(state.get("locked_by_parent"))
+                or bool(state.get("quota_locked"))
+                or bool(state.get("schedule_locked"))
+            ) and not bool(policy.limitPausedToday)
+            proc_report = await asyncio.to_thread(
+                scan_and_enforce_processes,
+                policy,
+                enforce_strict=enforce_strict,
+                allow_kill=self.settings.enforce_process_kill,
+                device_locked=device_locked,
             )
-            recorded = self.store.record_blocked_popup(popup)
-            dialog_key = (popup.appId, popup.processName.lower())
-            now_mono = time.monotonic()
-            if self.settings.native_block_popup and recorded:
-                self._last_dialog_shown[dialog_key] = now_mono
-                show_native_block_dialog(
-                    app_name=popup.appName,
-                    process_name=popup.processName,
-                    reason=popup.reason,
-                    matched_by=popup.matchedBy,
-                    matched_sha256=popup.matchedSha256,
-                    duration_label=popup.durationLabel,
+            dialog_shown_this_cycle = False
+            for ev in proc_report.matched_events:
+                pid_val = ev.get("pid")
+                app_id = str(ev.get("appId") or "app")
+                if pid_val is not None:
+                    pid_key = (app_id, int(pid_val))
+                    if pid_key in self._seen_blocked_pids:
+                        continue
+                popup = BlockedProcessPopupSchema(
+                    id=f"pop-{new_idempotency_key('pop')[:10]}",
+                    appId=app_id,
+                    appName=str(ev.get("appName") or ev.get("processName") or "Ứng dụng"),
+                    processName=str(ev.get("processName") or ""),
+                    executablePath=ev.get("executablePath"),
+                    matchedBy=ev.get("matchedBy") or "process_name",  # type: ignore[arg-type]
+                    matchedSha256=ev.get("matchedSha256"),
+                    pid=pid_val,
+                    reason=str(ev.get("reason") or "Ứng dụng tạm bị chặn theo thỏa thuận gia đình."),
+                    durationLabel=ev.get("durationLabel"),
+                    occurredAt=utc_iso(),
+                    terminated=bool(ev.get("terminated")),
+                    acknowledged=False,
                 )
-            if recorded:
-                event_type = (
-                    "process_renamed_detected"
-                    if popup.matchedBy == "sha256"
-                    else "app_blocked"
+                recorded = self.store.record_blocked_popup(popup)
+                if pid_val is not None:
+                    if len(self._seen_blocked_pids) >= 512:
+                        self._seen_blocked_pids.clear()
+                    self._seen_blocked_pids.add((app_id, int(pid_val)))
+                now_mono = time.monotonic()
+                is_lock_block = popup.matchedBy == "device_lock"
+                dialog_key = (
+                    ("__device_lock__", "__all__")
+                    if is_lock_block
+                    else (popup.appId, popup.processName.lower())
                 )
-                self.store.enqueue_event(
-                    TelemetryEventInput(
-                        idempotencyKey=new_idempotency_key("blk"),
-                        eventType=event_type,  # type: ignore[arg-type]
-                        occurredAt=popup.occurredAt,
-                        appName=popup.appName,
-                        details={
-                            "processName": popup.processName,
-                            "matchedBy": popup.matchedBy,
-                            "matchedSha256": popup.matchedSha256,
-                            "terminated": popup.terminated,
-                            "summary": f"Đã chặn {popup.processName} ({popup.appName}) — {popup.reason}",
-                        },
+                key_cooldown = 15.0 if is_lock_block else 3.0
+                global_cooldown = 2.0
+                can_show_native = (
+                    self.settings.native_block_popup
+                    and recorded
+                    and not dialog_shown_this_cycle
+                    and (now_mono - self._last_any_dialog_mono >= global_cooldown)
+                    and (now_mono - self._last_dialog_shown.get(dialog_key, -1e9) >= key_cooldown)
+                )
+                if can_show_native:
+                    opened = show_native_block_dialog(
+                        app_name=popup.appName,
+                        process_name=popup.processName,
+                        reason=popup.reason,
+                        matched_by=popup.matchedBy,
+                        matched_sha256=popup.matchedSha256,
+                        duration_label=popup.durationLabel,
                     )
-                )
-        return proc_report
+                    if opened:
+                        dialog_shown_this_cycle = True
+                        self._last_any_dialog_mono = now_mono
+                        self._last_dialog_shown[dialog_key] = now_mono
+                if recorded:
+                    event_type = (
+                        "process_renamed_detected"
+                        if popup.matchedBy == "sha256"
+                        else "app_blocked"
+                    )
+                    self.store.enqueue_event(
+                        TelemetryEventInput(
+                            idempotencyKey=new_idempotency_key("blk"),
+                            eventType=event_type,  # type: ignore[arg-type]
+                            occurredAt=popup.occurredAt,
+                            appName=popup.appName,
+                            details={
+                                "processName": popup.processName,
+                                "matchedBy": popup.matchedBy,
+                                "matchedSha256": popup.matchedSha256,
+                                "terminated": popup.terminated,
+                                "summary": f"Đã chặn {popup.processName} ({popup.appName}) — {popup.reason}",
+                            },
+                        )
+                    )
+            return proc_report
 
     def stop(self) -> None:
         self._stop_requested.set()

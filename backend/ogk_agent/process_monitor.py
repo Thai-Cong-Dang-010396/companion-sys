@@ -906,6 +906,9 @@ class ProcessEnforcementReport:
     matched_events: list[dict[str, Any]] = field(default_factory=list)
 
 
+_NATIVE_DIALOG_LOCK = threading.Lock()
+
+
 def show_native_block_dialog(
     *,
     app_name: str,
@@ -914,11 +917,15 @@ def show_native_block_dialog(
     matched_by: str,
     matched_sha256: str | None = None,
     duration_label: str | None = None,
-) -> None:
+) -> bool:
     """
     Non-silent OS notification dialog when a blocked process is terminated on Windows/macOS/Linux.
-    Runs asynchronously on a daemon thread so process monitoring never blocks.
+    Runs asynchronously on a daemon thread so process monitoring never blocks, and guarantees
+    at most ONE native OS dialog is open at a time so multiple popups never stack on screen.
     """
+    if not _NATIVE_DIALOG_LOCK.acquire(blocking=False):
+        return False
+
     title = f"Người Bạn Đồng Hành — Đã tạm dừng {app_name}"
     hash_line = (
         f"\nNhận diện SHA-256: {matched_sha256[:16]}... (chống đổi tên tệp)"
@@ -938,8 +945,8 @@ def show_native_block_dialog(
             if sys.platform == "win32":
                 import ctypes
 
-                # MB_OK (0x0) | MB_ICONINFORMATION (0x40) | MB_TOPMOST (0x40000)
-                ctypes.windll.user32.MessageBoxW(None, body, title, 0x00040040)
+                # MB_OK (0x0) | MB_ICONINFORMATION (0x40) | MB_TOPMOST (0x40000) | MB_SETFOREGROUND (0x10000)
+                ctypes.windll.user32.MessageBoxW(None, body, title, 0x00050040)
             elif sys.platform == "darwin":
                 import subprocess
 
@@ -974,8 +981,15 @@ def show_native_block_dialog(
                         )
         except Exception:
             pass
+        finally:
+            _NATIVE_DIALOG_LOCK.release()
 
-    threading.Thread(target=_display, daemon=True).start()
+    try:
+        threading.Thread(target=_display, daemon=True).start()
+        return True
+    except Exception:
+        _NATIVE_DIALOG_LOCK.release()
+        return False
 
 
 def _candidate_executable_paths(

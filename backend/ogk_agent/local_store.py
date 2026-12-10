@@ -1522,9 +1522,16 @@ class AgentLocalStore:
         with self._lock:
             current = self.list_blocked_popups()
             # Deduplicate active unacknowledged popup for the same appId,
+            # consolidate concurrent device_lock popups to avoid flooding the UI,
             # and ignore lingering duplicate events from an already-acknowledged PID.
             for existing in current:
                 if not existing.acknowledged and existing.appId == popup.appId:
+                    return False
+                if (
+                    popup.matchedBy == "device_lock"
+                    and not existing.acknowledged
+                    and existing.matchedBy == "device_lock"
+                ):
                     return False
                 if (
                     existing.acknowledged
@@ -1534,7 +1541,7 @@ class AgentLocalStore:
                     and existing.pid == popup.pid
                 ):
                     return False
-            next_list = [popup, *current][:15]
+            next_list = [popup, *current][:50]
             self._conn.execute(
                 "UPDATE agent_state SET blocked_popups_json = ?, updated_at = ? WHERE id = 1",
                 (json.dumps([p.model_dump() for p in next_list], ensure_ascii=False), utc_iso()),

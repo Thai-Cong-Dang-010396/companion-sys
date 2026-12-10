@@ -48,20 +48,67 @@ LOCK_EXEMPT_SYSTEM_EXECUTABLES: frozenset[str] = (
             "uvicorn",
             "uvicorn.exe",
             "conhost.exe",
+            "openconsole.exe",
             "fontdrvhost.exe",
             "ctfmon.exe",
             "audiodg.exe",
             "spoolsv.exe",
             "dllhost.exe",
+            "rundll32.exe",
+            "regsvr32.exe",
+            "msiexec.exe",
             "wudfhost.exe",
+            "taskhostw.exe",
+            "sihost.exe",
+            "runtimebroker.exe",
+            "backgroundtaskhost.exe",
+            "applicationframehost.exe",
+            "aggregatorhost.exe",
+            "crossdeviceservice.exe",
             "systemsettings.exe",
             "securityhealthsystray.exe",
             "securityhealthservice.exe",
             "msmpeng.exe",
             "smartscreen.exe",
             "searchindexer.exe",
+            "searchhost.exe",
+            "searchprotocolhost.exe",
+            "searchfilterhost.exe",
             "startmenuexperiencehost.exe",
             "shellexperiencehost.exe",
+            "wmiprvse.exe",
+            "wmiapsrv.exe",
+            "ngentask.exe",
+            "ngen.exe",
+            "mscorsvw.exe",
+            "werfault.exe",
+            "werfaultsecure.exe",
+            "wermgr.exe",
+            "compattelrunner.exe",
+            "tiworker.exe",
+            "trustedinstaller.exe",
+            "wuauclt.exe",
+            "usoclient.exe",
+            "musnotification.exe",
+            "sppsvc.exe",
+            "vssvc.exe",
+            "dashost.exe",
+            "wlanext.exe",
+            "wbengine.exe",
+            "vm3dservice.exe",
+            "vmtoolsd.exe",
+            "vmwaretray.exe",
+            "vmwareuser.exe",
+            "vboxservice.exe",
+            "vboxtray.exe",
+            "nvcontainer.exe",
+            "nvdisplay.container.exe",
+            "igfxem.exe",
+            "igfxcuiservice.exe",
+            "rtkauduservice64.exe",
+            "nahimicservice.exe",
+            "esif_uf.exe",
+            "dptf_helper.exe",
             "systemd",
             "init",
             "dbus-daemon",
@@ -123,9 +170,16 @@ def is_protected_process(process_name: str, app_id: str = "", app_name: str = ""
     return False
 
 
-def is_lock_exempt_process(process_name: str, app_id: str = "", app_name: str = "") -> bool:
+def is_lock_exempt_process(
+    process_name: str,
+    app_id: str = "",
+    app_name: str = "",
+    executable_path: str | None = None,
+) -> bool:
     pname = (process_name or "").strip().lower()
     if pname in LOCK_EXEMPT_SYSTEM_EXECUTABLES or is_protected_process(pname, app_id, app_name):
+        return True
+    if pname and is_os_or_system_application(exe_name=pname, exe_path=executable_path):
         return True
     return False
 
@@ -301,9 +355,15 @@ _OS_DISPLAY_NOISE_TOKENS: tuple[str, ...] = (
 _OS_PATH_SEGMENTS: tuple[str, ...] = (
     "\\windows\\",
     "/windows/",
+    "\\winsxs\\",
+    "\\microsoft.net\\",
     "\\systemapps\\",
     "\\immersivecontrolpanel\\",
     "\\programdata\\package cache\\",
+    "\\program files\\vmware\\",
+    "\\program files (x86)\\vmware\\",
+    "\\program files\\oracle\\virtualbox guest additions\\",
+    "\\program files\\common files\\microsoft shared\\",
     "/system/",
     "/library/apple/",
     "/sbin/",
@@ -376,6 +436,8 @@ def is_os_or_system_application(
         bad in lower
         for bad in ("unins", "setup", "installer", "redist", "vcredist", "crashreport", "helper")
     ):
+        return True
+    if lower.endswith(("service.exe", "svc.exe")):
         return True
     if lower.startswith("python3.") or lower.startswith("systemd-"):
         return True
@@ -552,7 +614,7 @@ def match_executable_against_rules(
         return None
     if is_protected_process(pname_lower):
         return None
-    if device_locked and is_lock_exempt_process(pname_lower):
+    if device_locked and is_lock_exempt_process(pname_lower, executable_path=executable_path):
         return None
     if pname_lower and (
         pname_lower in protected_browsers
@@ -679,7 +741,12 @@ def match_executable_against_rules(
 
     # Pass 3: Strict lockdown blocks non-exempt, non-browser user executables (browsers stay open
     # for localhost:3000 lock UI while DNS Proxy 127.0.0.1:53 blocks external websites).
-    if device_locked and pname_lower and not is_lock_exempt_process(pname_lower) and not is_browser:
+    if (
+        device_locked
+        and pname_lower
+        and not is_lock_exempt_process(pname_lower, executable_path=executable_path)
+        and not is_browser
+    ):
         return ProcessRuleMatch(
             rule_id=f"lock-{pname_lower}",
             rule_name=process_name,

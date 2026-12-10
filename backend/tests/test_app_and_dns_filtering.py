@@ -952,12 +952,20 @@ class TestStrictDeviceLockdownCore(unittest.TestCase):
             )
         )
 
-        # OS shell, emergency dialers, and OGK-Agent itself are ALWAYS exempt
-        for safe_proc in ("explorer.exe", "EmergencyDialer.exe", "ogk_agent.exe"):
+        # OS shell, emergency dialers, Windows/VM background services, and OGK-Agent are ALWAYS exempt
+        for safe_proc, safe_path in (
+            ("explorer.exe", None),
+            ("EmergencyDialer.exe", None),
+            ("ogk_agent.exe", None),
+            ("vm3dservice.exe", r"C:\Windows\System32\vm3dservice.exe"),
+            ("OpenConsole.exe", r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\OpenConsole.exe"),
+            ("ngentask.exe", r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\ngentask.exe"),
+            ("customhelper.exe", r"C:\Windows\System32\customhelper.exe"),
+        ):
             self.assertIsNone(
                 match_executable_against_rules(
                     process_name=safe_proc,
-                    executable_path=None,
+                    executable_path=safe_path,
                     sha256_hex=None,
                     app_rules=rules,
                     device_locked=True,
@@ -1257,6 +1265,25 @@ class TestStrictDeviceLockdown(unittest.TestCase):
             self.assertFalse(store.record_blocked_popup(p1.model_copy(update={"id": "pop-1c"})))
             # Fresh launch (new PID 7002) displays reason once again
             self.assertTrue(store.record_blocked_popup(p1.model_copy(update={"id": "pop-2", "pid": 7002})))
+
+            # Multiple concurrent device_lock popups must consolidate into 1 unacked popup (never stack 10+)
+            lock_pop_1 = BlockedProcessPopupSchema(
+                id="lock-pop-1",
+                appId="lock-word.exe",
+                appName="word.exe",
+                processName="word.exe",
+                matchedBy="device_lock",
+                pid=8001,
+                reason="Máy đang bị khóa.",
+                occurredAt=utc_iso(),
+                terminated=True,
+                acknowledged=False,
+            )
+            lock_pop_2 = lock_pop_1.model_copy(
+                update={"id": "lock-pop-2", "appId": "lock-spotify.exe", "appName": "spotify.exe", "processName": "spotify.exe", "pid": 8002}
+            )
+            self.assertTrue(store.record_blocked_popup(lock_pop_1))
+            self.assertFalse(store.record_blocked_popup(lock_pop_2))
 
 
 if __name__ == "__main__":
