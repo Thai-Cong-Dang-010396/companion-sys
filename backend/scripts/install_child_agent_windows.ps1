@@ -55,6 +55,19 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
+function Invoke-QuietNative {
+    param([scriptblock]$Command)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Command 2>$null | Out-Null
+    } catch {
+        # Ignore benign native command stderr when cleaning up optional tasks/services
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Stop-ProcessOnTcpPort {
     param([int]$Port)
     try {
@@ -143,7 +156,13 @@ function Wait-ForAgentReady {
 }
 
 if ($ChildUsername) {
-    $adminMembers = net localgroup Administrators 2>$null
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $adminMembers = net localgroup Administrators 2>$null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($adminMembers -match "^\s*$([regex]::Escape($ChildUsername))\s*$") {
         throw "[OGK-Security] Tai khoan tre '$ChildUsername' KHONG duoc phep thuoc nhom Administrators."
     }
@@ -152,7 +171,7 @@ if ($ChildUsername) {
 Write-Host "[OGK] Thiet lap ACL thu muc du lieu chi SYSTEM & Administrators duoc ghi..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
-& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" | Out-Null
+Invoke-QuietNative { & icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" }
 
 $ResolvedCaPath = ""
 $DataCaPath = Join-Path $DataDir "server-ca.pem"
@@ -192,13 +211,21 @@ $BackendEnvPath = Join-Path $BackendDir ".env"
 $DataEnvPath = Join-Path $DataDir ".env"
 Write-Utf8NoBom -Path $BackendEnvPath -Content $envContent
 Write-Utf8NoBom -Path $DataEnvPath -Content $envContent
-& icacls $BackendEnvPath /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "Users:R" | Out-Null
-& icacls $DataEnvPath /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "Users:R" | Out-Null
+Invoke-QuietNative { & icacls $BackendEnvPath /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "Users:R" }
+Invoke-QuietNative { & icacls $DataEnvPath /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "Users:R" }
 
 Write-Host "[OGK] Dung phien ban cu (neu co) de tranh xung dot cong 17890 / 3000..." -ForegroundColor Cyan
 foreach ($taskName in @("OGKAgentServiceTask", "OGKChildUI")) {
-    & schtasks.exe /End /TN $taskName 2>$null | Out-Null
-    & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
+    try {
+        $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($existingTask) {
+            Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Invoke-QuietNative { & schtasks.exe /End /TN $taskName }
+        Invoke-QuietNative { & schtasks.exe /Delete /TN $taskName /F }
+    }
 }
 $existingSvc = Get-Service -Name "OGKAgentService" -ErrorAction SilentlyContinue
 if ($existingSvc) {
@@ -206,7 +233,7 @@ if ($existingSvc) {
         Stop-Service -Name "OGKAgentService" -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
     }
-    & sc.exe delete OGKAgentService 2>$null | Out-Null
+    Invoke-QuietNative { & sc.exe delete OGKAgentService }
     Start-Sleep -Milliseconds 800
 }
 Stop-ProcessOnTcpPort -Port 17890
@@ -218,6 +245,8 @@ Stop-ExistingAgentProcesses
 Write-Host "[OGK] Cai dat va khoi dong OGKAgentService (quyen SYSTEM)..." -ForegroundColor Cyan
 $ServiceInstalled = $false
 Push-Location $BackendDir
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 try {
     & $PythonExe -m ogk_agent.windows_service --startup auto install 2>&1 | Out-Host
     if ($LASTEXITCODE -eq 0) {
@@ -226,6 +255,7 @@ try {
 } catch {
     Write-Warning "[OGK] Khong cai dat duoc Windows Service (pywin32): $($_.Exception.Message)"
 } finally {
+    $ErrorActionPreference = $prevEap
     Pop-Location
 }
 
@@ -253,14 +283,17 @@ if ($ServiceInstalled -and (Test-Path $ServiceRegPath)) {
     if (Test-Path $ParamsPath) {
         New-ItemProperty -Path $ParamsPath -Name "PythonPath" -PropertyType String -Value $BackendDir -Force | Out-Null
     }
-    & sc.exe failure OGKAgentService reset= 60 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+    Invoke-QuietNative { & sc.exe failure OGKAgentService reset= 60 actions= restart/5000/restart/10000/restart/30000 }
 
     Push-Location $BackendDir
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         & $PythonExe -m ogk_agent.windows_service start 2>&1 | Out-Host
     } catch {
         Write-Warning "[OGK] Windows SCM bao loi khi Start OGKAgentService: $($_.Exception.Message)"
     } finally {
+        $ErrorActionPreference = $prevEap
         Pop-Location
     }
 
@@ -272,7 +305,7 @@ if ($ServiceInstalled -and (Test-Path $ServiceRegPath)) {
 if (-not $AgentReady) {
     Write-Warning "[OGK] OGKAgentService khong phan hoi qua pythonservice.exe ($($script:LastAgentProbeError)); chuyen sang Task Scheduler SYSTEM (run-local)..."
     Stop-Service -Name "OGKAgentService" -Force -ErrorAction SilentlyContinue
-    & sc.exe delete OGKAgentService 2>$null | Out-Null
+    Invoke-QuietNative { & sc.exe delete OGKAgentService }
     Stop-ProcessOnTcpPort -Port 17890
     Stop-ExistingAgentProcesses
 
@@ -336,14 +369,23 @@ VITE_OGK_DEFAULT_MODE=child
     Write-Utf8NoBom -Path $FrontendEnvPath -Content $FrontendEnvContent
 
     Push-Location $RepoRoot
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         if (-not (Test-Path (Join-Path $RepoRoot "node_modules"))) {
             Write-Host "[OGK] Dang cai dat node_modules cho giao dien..." -ForegroundColor Cyan
             & $NpmCmd.Source install
+            if ($LASTEXITCODE -ne 0) {
+                throw "[OGK] npm install that bai (ma loi $LASTEXITCODE)."
+            }
         }
         Write-Host "[OGK] Dang build giao dien Tre (dist/)..." -ForegroundColor Cyan
         & $NpmCmd.Source run build
+        if ($LASTEXITCODE -ne 0) {
+            throw "[OGK] npm run build that bai (ma loi $LASTEXITCODE)."
+        }
     } finally {
+        $ErrorActionPreference = $prevEap
         Pop-Location
     }
 
@@ -400,7 +442,7 @@ shell.Run cmd, 0, False
     }
 }
 
-& ipconfig /flushdns 2>$null | Out-Null
+Invoke-QuietNative { & ipconfig /flushdns }
 Write-Host "[OGK] Hoan tat kich hoat Agent + giao dien localhost:$FrontendPort." -ForegroundColor Green
 Write-Host "  Luu y: Neu Edge/Chrome dang mo san truoc khi cai dat, hay dong va mo lai trinh duyet 1 lan de ap dung ngay tat DoH/QUIC." -ForegroundColor Yellow
 Write-Host "  Kiem tra DNS: nslookup www.google.com 127.0.0.1"
