@@ -501,13 +501,24 @@ class AgentSyncWorker:
                 self.store.set_limit_paused_today(True)
                 self._schedule_flush_dns_cache()
                 self._wake_loops()
+            elif cmd_type == "resume_today":
+                self.store.set_limit_paused_today(False)
+                self._schedule_flush_dns_cache()
+                self._wake_loops()
             elif cmd_type == "wipe_child_data":
                 self.store.wipe_child_data()
             elif cmd_type == "rescan_apps":
                 self._force_rescan_next = True
                 self._wake_loops()
 
-        if cmd_type in ("break_15", "pause_today", "lock_now", "unlock", "add_minutes_15"):
+        if cmd_type in (
+            "break_15",
+            "pause_today",
+            "resume_today",
+            "lock_now",
+            "unlock",
+            "add_minutes_15",
+        ):
             self.store.set_active_notice(
                 RemoteCommandNoticeSchema(
                     id=cmd_id,

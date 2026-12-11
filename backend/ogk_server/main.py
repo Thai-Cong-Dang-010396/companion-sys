@@ -2358,7 +2358,14 @@ def create_server_app(
         notice_type = (
             cmd.cmd_type
             if cmd.cmd_type
-            in ("break_15", "pause_today", "lock_now", "unlock", "add_minutes_15")
+            in (
+                "break_15",
+                "pause_today",
+                "resume_today",
+                "lock_now",
+                "unlock",
+                "add_minutes_15",
+            )
             else "break_15"
         )
         notice_payload = RemoteCommandNoticeSchema(

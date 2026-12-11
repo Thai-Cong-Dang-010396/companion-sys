@@ -111,7 +111,13 @@ export interface ChildRequest {
 
 export interface RemoteCommandNotice {
   id: string;
-  type: 'break_15' | 'pause_today' | 'lock_now' | 'unlock' | 'add_minutes_15';
+  type:
+    | 'break_15'
+    | 'pause_today'
+    | 'resume_today'
+    | 'lock_now'
+    | 'unlock'
+    | 'add_minutes_15';
   title: string;
   message: string;
   sentAt: string;

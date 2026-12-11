@@ -1037,7 +1037,14 @@ def get_latest_remote_notice(
         .filter(
             RemoteCommandModel.device_id == device_id,
             RemoteCommandModel.cmd_type.in_(
-                ["break_15", "pause_today", "lock_now", "unlock", "add_minutes_15"]
+                [
+                    "break_15",
+                    "pause_today",
+                    "resume_today",
+                    "lock_now",
+                    "unlock",
+                    "add_minutes_15",
+                ]
             ),
         )
         .order_by(RemoteCommandModel.created_at.desc())
@@ -1482,6 +1489,10 @@ def apply_remote_command_to_device(
             "Tạm dừng giới hạn hôm nay",
             "Phụ huynh đã bỏ giới hạn thời gian cho riêng hôm nay.",
         ),
+        "resume_today": (
+            "Bật giới hạn hôm nay",
+            "Phụ huynh đã bật lại giới hạn thời gian cho hôm nay.",
+        ),
         "lock_now": (
             "Khóa máy ngay",
             lock_custom_message,
@@ -1509,25 +1520,47 @@ def apply_remote_command_to_device(
     if cmd_type == "pause_today":
         device.limit_paused_today = True
         device.quota_locked = False
+        device.schedule_locked = False
+        device.grace_remaining_seconds = 0
+        device.active_warning_level = None
+        device.policy_version += 1
+    elif cmd_type == "resume_today":
+        device.limit_paused_today = False
+        device.grace_remaining_seconds = 0
+        device.active_warning_level = None
+        schedule_disallowed = not is_schedule_slot_allowed(
+            load_schedule_matrix(device), now.astimezone()
+        )
+        device.schedule_locked = schedule_disallowed
+        reevaluate_device_quota_lock(device, now.astimezone())
         device.policy_version += 1
     elif cmd_type == "lock_now":
         device.locked_by_parent = True
         device.policy_version += 1
     elif cmd_type == "unlock":
+        was_paused = bool(device.limit_paused_today)
         device.locked_by_parent = False
         _, _, _, today_base = resolve_effective_limits(device)
         effective_limit = today_base + max(0, int(device.bonus_minutes))
-        quota_exceeded = int(getattr(device, "used_minutes_today", 0) or 0) >= effective_limit
+        has_remaining_time_today = (
+            int(getattr(device, "used_minutes_today", 0) or 0) < effective_limit
+        )
         schedule_disallowed = not is_schedule_slot_allowed(
             load_schedule_matrix(device), now.astimezone()
         )
-        if (
-            getattr(device, "quota_locked", False)
-            or int(getattr(device, "grace_remaining_seconds", 0) or 0) > 0
-            or quota_exceeded
-            or getattr(device, "schedule_locked", False)
-            or schedule_disallowed
-        ):
+        if has_remaining_time_today and not schedule_disallowed:
+            # Today still has remaining time and schedule allows -> auto-enable today's limit
+            device.quota_locked = False
+            device.schedule_locked = False
+            device.grace_remaining_seconds = 0
+            device.active_warning_level = None
+            device.limit_paused_today = False
+            if was_paused and not cleaned_reason:
+                message = (
+                    "Phụ huynh đã mở khóa máy từ xa. Hôm nay vẫn còn thời gian nên "
+                    "giới hạn hôm nay đã tự động bật lại."
+                )
+        else:
             device.quota_locked = False
             device.schedule_locked = False
             device.grace_remaining_seconds = 0

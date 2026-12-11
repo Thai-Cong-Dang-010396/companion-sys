@@ -102,7 +102,13 @@ export function RequestIconTile({ type }: { type: 'stopwatch' | 'puzzle' }) {
 export function RemoteIconTile({
   type,
 }: {
-  type: 'break_15' | 'pause_today' | 'lock_now' | 'unlock' | 'add_minutes_15';
+  type:
+    | 'break_15'
+    | 'pause_today'
+    | 'resume_today'
+    | 'lock_now'
+    | 'unlock'
+    | 'add_minutes_15';
 }) {
   if (type === 'add_minutes_15') {
     return (
@@ -122,6 +128,13 @@ export function RemoteIconTile({
     return (
       <div className="w-11 h-11 rounded-xl bg-[#FEF3C7] text-[#B45309] flex items-center justify-center shrink-0">
         <Hourglass className="w-5 h-5 stroke-[2]" />
+      </div>
+    );
+  }
+  if (type === 'resume_today') {
+    return (
+      <div className="w-11 h-11 rounded-xl bg-[#CCFBF1] text-[#0F766E] flex items-center justify-center shrink-0">
+        <Timer className="w-5 h-5 stroke-[2]" />
       </div>
     );
   }

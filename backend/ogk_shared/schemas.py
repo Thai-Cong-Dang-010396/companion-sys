@@ -47,6 +47,7 @@ AppCategory = Literal["Học tập", "Trình duyệt", "Giải trí", "Game", "K
 RemoteCommandType = Literal[
     "break_15",
     "pause_today",
+    "resume_today",
     "lock_now",
     "unlock",
     "add_minutes_15",
@@ -54,6 +55,7 @@ RemoteCommandType = Literal[
 PendingAgentCommandType = Literal[
     "break_15",
     "pause_today",
+    "resume_today",
     "lock_now",
     "unlock",
     "add_minutes_15",

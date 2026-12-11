@@ -47,6 +47,7 @@ import {
   CategoryBudgetRule,
   ChildRequest,
   createDefaultScheduleMatrix,
+  isScheduleSlotAllowed,
   ParentTab,
   RemoteCommandNotice,
   TaskRewardItem,
@@ -329,6 +330,8 @@ export default function App() {
           if (event.payload.type === 'pause_today') {
             setLimitPausedToday(true);
             setQuotaLocked(false);
+          } else if (event.payload.type === 'resume_today') {
+            setLimitPausedToday(false);
           } else if (event.payload.type === 'lock_now') {
             setLockedByParent(true);
           } else if (event.payload.type === 'unlock') {
@@ -1076,6 +1079,15 @@ export default function App() {
         ) {
           setLockedByParent(false);
           if (
+            usedMinutesToday < dailyLimitMinutes &&
+            isScheduleSlotAllowed(scheduleMatrix)
+          ) {
+            setQuotaLocked(false);
+            setScheduleLocked(false);
+            setGraceRemainingSeconds(0);
+            setActiveWarningLevel(null);
+            setLimitPausedToday(false);
+          } else if (
             quotaLocked ||
             graceRemainingSeconds > 0 ||
             scheduleLocked
@@ -1148,6 +1160,7 @@ export default function App() {
       add_minutes_15: 'Cộng thêm 15 phút',
       break_15: 'Cho nghỉ 15 phút',
       pause_today: 'Tạm dừng giới hạn hôm nay',
+      resume_today: 'Bật giới hạn hôm nay',
       lock_now: 'Khóa máy ngay',
       unlock: 'Mở khóa máy',
     };
@@ -1157,6 +1170,9 @@ export default function App() {
       hour: '2-digit',
       minute: '2-digit',
     });
+
+    const hasRemainingTimeToday = usedMinutesToday < dailyLimitMinutes;
+    const scheduleAllowedNow = isScheduleSlotAllowed(scheduleMatrix, now);
 
     if (type === 'add_minutes_15') {
       const nextLimit = dailyLimitMinutes + 15;
@@ -1176,13 +1192,26 @@ export default function App() {
     } else if (type === 'pause_today') {
       setLimitPausedToday(true);
       setQuotaLocked(false);
+      setScheduleLocked(false);
       setGraceRemainingSeconds(0);
       setActiveWarningLevel(null);
+    } else if (type === 'resume_today') {
+      setLimitPausedToday(false);
+      setGraceRemainingSeconds(0);
+      setActiveWarningLevel(null);
+      setScheduleLocked(!scheduleAllowedNow);
+      setQuotaLocked(!hasRemainingTimeToday);
     } else if (type === 'lock_now') {
       setLockedByParent(true);
     } else if (type === 'unlock') {
       setLockedByParent(false);
-      if (quotaLocked || graceRemainingSeconds > 0 || scheduleLocked) {
+      if (hasRemainingTimeToday && scheduleAllowedNow) {
+        setQuotaLocked(false);
+        setScheduleLocked(false);
+        setGraceRemainingSeconds(0);
+        setActiveWarningLevel(null);
+        setLimitPausedToday(false);
+      } else {
         setQuotaLocked(false);
         setScheduleLocked(false);
         setGraceRemainingSeconds(0);
@@ -1210,8 +1239,12 @@ export default function App() {
           ? 'Phụ huynh tạm dừng đồng hồ giới hạn 15 phút để con nghỉ ngơi mắt.'
           : type === 'pause_today'
           ? 'Phụ huynh đã bỏ giới hạn thời gian cho riêng hôm nay.'
+          : type === 'resume_today'
+          ? 'Phụ huynh đã bật lại giới hạn thời gian cho hôm nay.'
           : type === 'unlock'
-          ? 'Phụ huynh đã mở khóa máy từ xa để con tiếp tục học tập.'
+          ? prevPaused && hasRemainingTimeToday && scheduleAllowedNow
+            ? 'Phụ huynh đã mở khóa máy từ xa. Hôm nay vẫn còn thời gian nên giới hạn hôm nay đã tự động bật lại.'
+            : 'Phụ huynh đã mở khóa máy từ xa để con tiếp tục học tập.'
           : lockMessage,
       sentAt: timeLabel,
     });

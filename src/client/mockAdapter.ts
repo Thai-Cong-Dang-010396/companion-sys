@@ -1839,13 +1839,39 @@ export class OgkMockAdapter {
         message: 'Phụ huynh đã bỏ giới hạn thời gian cho riêng hôm nay.',
         sentAt,
       };
+    } else if (type === 'resume_today') {
+      this.advanceQuotaClock();
+      this.state.limitPausedToday = false;
+      this.graceRemainingSeconds = 0;
+      this.state.graceRemainingSeconds = 0;
+      this.reevaluateQuotaLock(true, false);
+      this.lastTickPerfMs = performance.now();
+      this.tickRemainderMs = 0;
+      notice = {
+        id: `cmd-${Date.now()}`,
+        type,
+        title: 'Bật giới hạn hôm nay',
+        message: 'Phụ huynh đã bật lại giới hạn thời gian cho hôm nay.',
+        sentAt,
+      };
     } else if (type === 'unlock') {
+      this.advanceQuotaClock();
+      const wasPaused = Boolean(this.state.limitPausedToday);
       this.state.lockedByParent = false;
-      if (
-        this.state.quotaLocked ||
-        this.graceRemainingSeconds > 0 ||
-        this.state.scheduleLocked
-      ) {
+      const { effectiveDailyLimit } = this.resolveEffectiveLimits();
+      const limitSeconds = Math.max(60, effectiveDailyLimit * 60);
+      const hasRemainingTimeToday =
+        this.activeSecondsToday < limitSeconds &&
+        this.state.usedMinutesToday < effectiveDailyLimit;
+      const scheduleAllowed = isScheduleSlotAllowed(this.state.scheduleMatrix);
+      if (hasRemainingTimeToday && scheduleAllowed) {
+        this.state.quotaLocked = false;
+        this.state.scheduleLocked = false;
+        this.graceRemainingSeconds = 0;
+        this.state.graceRemainingSeconds = 0;
+        this.state.limitPausedToday = false;
+        this.reevaluateQuotaLock(false, false);
+      } else {
         this.state.quotaLocked = false;
         this.state.scheduleLocked = false;
         this.graceRemainingSeconds = 0;
@@ -1862,6 +1888,8 @@ export class OgkMockAdapter {
         title: 'Mở khóa máy',
         message: cleanedReason
           ? `Phụ huynh đã mở khóa máy từ xa. Lý do: ${cleanedReason}`
+          : wasPaused && hasRemainingTimeToday && scheduleAllowed
+          ? 'Phụ huynh đã mở khóa máy từ xa. Hôm nay vẫn còn thời gian nên giới hạn hôm nay đã tự động bật lại.'
           : 'Phụ huynh đã mở khóa máy từ xa để con tiếp tục học tập.',
         sentAt,
       };

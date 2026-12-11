@@ -1829,6 +1829,40 @@ export function ParentApp({
               </div>
             )}
 
+            {limitPausedToday && !lockedByParent && (
+              <div
+                role="status"
+                className="rounded-2xl bg-[#FFFBEB] border border-[#FCD34D] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-[#FEF3C7] text-[#B45309] flex items-center justify-center shrink-0 mt-0.5">
+                    <PauseCircle className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="font-display font-bold text-[14.5px] text-[#78350F]">
+                      Giới hạn thời gian hôm nay đang tạm dừng
+                    </div>
+                    <p className="text-[12.5px] text-[#92400E] mt-0.5">
+                      Đã dùng {formatDuration(usedMinutesToday)} / {formatDuration(dailyLimitMinutes)}. Bấm “Bật giới hạn hôm nay” để đếm ngược và áp dụng lại hạn mức.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={pendingActionKey === 'remote-resume_today'}
+                  onClick={() => handleRemoteClick('resume_today')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[13px] font-semibold transition-colors cursor-pointer shrink-0 self-start sm:self-center disabled:opacity-60"
+                >
+                  {pendingActionKey === 'remote-resume_today' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Clock className="w-3.5 h-3.5" />
+                  )}
+                  <span>Bật giới hạn hôm nay</span>
+                </button>
+              </div>
+            )}
+
             {/* 3 KPI Summary Cards with Distinct Domain Accents */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {/* Card 1: Total Screen Time */}
@@ -4834,8 +4868,15 @@ export function ParentApp({
                 <div className="flex items-center gap-3.5 min-w-0">
                   <RemoteIconTile type="pause_today" />
                   <div className="min-w-0">
-                    <div className="font-display font-bold text-[15px] text-[#102A43]">
-                      Tạm dừng giới hạn hôm nay
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-display font-bold text-[15px] text-[#102A43]">
+                        Tạm dừng giới hạn hôm nay
+                      </span>
+                      {limitPausedToday && (
+                        <span className="px-2 py-0.5 rounded-md bg-[#FEF3C7] text-[#B45309] text-[11px] font-bold">
+                          Đang tạm dừng
+                        </span>
+                      )}
                     </div>
                     <div className="text-[13px] text-[#475569]">
                       Bỏ giới hạn thời gian cho riêng hôm nay (ví dụ ngày nghỉ).
@@ -4852,6 +4893,48 @@ export function ParentApp({
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   )}
                   <span>Gửi</span>
+                </button>
+              </div>
+
+              <div
+                className={`rounded-xl border p-4 flex items-center justify-between gap-4 transition-colors ${
+                  limitPausedToday
+                    ? 'border-[#5EEAD4] bg-[#F0FDFA]/80'
+                    : 'border-[#E2E8F0] bg-[#F8FAFC]'
+                }`}
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <RemoteIconTile type="resume_today" />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-display font-bold text-[15px] text-[#102A43]">
+                        Bật giới hạn hôm nay
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                          limitPausedToday
+                            ? 'bg-[#FEF3C7] text-[#B45309]'
+                            : 'bg-[#CCFBF1] text-[#0F766E]'
+                        }`}
+                      >
+                        {limitPausedToday ? 'Đang tắt' : 'Đang bật'}
+                      </span>
+                    </div>
+                    <div className="text-[13px] text-[#475569]">
+                      Áp dụng lại giới hạn thời gian &amp; khung giờ hôm nay (tự động bật lại khi mở khóa nếu hôm nay vẫn còn thời gian).
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={pendingActionKey === 'remote-resume_today'}
+                  onClick={() => handleRemoteClick('resume_today')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[13.5px] font-semibold transition-colors cursor-pointer shrink-0 disabled:opacity-60"
+                >
+                  {pendingActionKey === 'remote-resume_today' && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  )}
+                  <span>Bật giới hạn</span>
                 </button>
               </div>
 
@@ -4951,6 +5034,11 @@ export function ParentApp({
                     : lockedByParent || lastRemoteCommand?.type === 'lock_now'
                     ? 'Đang khóa từ xa'
                     : 'Đang mở'}
+                </strong>
+                {' · '}
+                Giới hạn hôm nay:{' '}
+                <strong className="font-semibold text-[#102A43]">
+                  {limitPausedToday ? 'Đang tạm dừng' : 'Đang bật'}
                 </strong>
                 , đồng bộ lần cuối {deviceInfo.lastSyncedText}. Khi mất mạng,
                 máy vẫn áp đúng quy tắc đã lưu.

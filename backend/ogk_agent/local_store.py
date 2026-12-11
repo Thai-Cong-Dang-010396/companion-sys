@@ -853,20 +853,31 @@ class AgentLocalStore:
             next_schedule_locked = int(state.get("schedule_locked") or 0)
             next_grace = int(state.get("grace_remaining_seconds") or 0)
             next_warn = state.get("active_warning_level")
-            schedule_disallowed = not is_schedule_slot_allowed(policy.scheduleMatrix)
-            if not locked and (
-                next_quota_locked
-                or next_grace > 0
-                or next_schedule_locked
-                or schedule_disallowed
-            ):
-                # Parent unlocked a quota-locked or schedule-locked device -> pause limits for today so it stays unlocked
-                next_quota_locked = 0
-                next_schedule_locked = 0
-                next_grace = 0
-                next_warn = None
-                policy.quotaLocked = False
-                policy.limitPausedToday = True
+            local_now = utc_now().astimezone()
+            eff_limit = compute_effective_daily_limit(policy, local_now)
+            policy.dailyLimitMinutes = eff_limit
+            active_sec = int(state.get("active_seconds_today") or 0)
+            used_min = int(state.get("used_minutes_today") or 0)
+            has_remaining_time_today = active_sec < eff_limit * 60 and used_min < eff_limit
+            schedule_disallowed = not is_schedule_slot_allowed(policy.scheduleMatrix, local_now)
+            if not locked:
+                if has_remaining_time_today and not schedule_disallowed:
+                    # Today still has remaining time and schedule allows -> auto-enable today's limit
+                    next_quota_locked = 0
+                    next_schedule_locked = 0
+                    next_grace = 0
+                    policy.quotaLocked = False
+                    policy.limitPausedToday = False
+                    rem_sec = max(0, eff_limit * 60 - active_sec)
+                    next_warn = compute_warning_level(rem_sec, 0, False, False)
+                else:
+                    # Parent unlocked a quota-locked or schedule-locked device -> pause limits for today so it stays unlocked
+                    next_quota_locked = 0
+                    next_schedule_locked = 0
+                    next_grace = 0
+                    next_warn = None
+                    policy.quotaLocked = False
+                    policy.limitPausedToday = True
             self._conn.execute(
                 """
                 UPDATE agent_state
@@ -961,20 +972,45 @@ class AgentLocalStore:
             state = self.get_state_row()
             policy = self.get_policy()
             policy.limitPausedToday = paused
-            next_quota_locked = (
-                0 if paused else int(state.get("quota_locked") or 0)
-            )
-            next_grace = 0 if paused else int(state.get("grace_remaining_seconds") or 0)
-            next_sched = 0 if paused else int(state.get("schedule_locked") or 0)
+            local_now = utc_now().astimezone()
+            eff_limit = compute_effective_daily_limit(policy, local_now)
+            policy.dailyLimitMinutes = eff_limit
+            if paused:
+                next_quota_locked = 0
+                next_grace = 0
+                next_sched = 0
+                next_warn = None
+            else:
+                active_sec = int(state.get("active_seconds_today") or 0)
+                used_min = int(state.get("used_minutes_today") or 0)
+                below_limit = active_sec < eff_limit * 60 and used_min < eff_limit
+                next_quota_locked = 0 if below_limit else 1
+                next_grace = 0
+                schedule_allowed = is_schedule_slot_allowed(policy.scheduleMatrix, local_now)
+                next_sched = 0 if schedule_allowed else 1
+                rem_sec = 0 if next_quota_locked else max(0, eff_limit * 60 - active_sec)
+                next_warn = compute_warning_level(
+                    rem_sec,
+                    next_grace,
+                    bool(next_quota_locked),
+                    bool(state.get("locked_by_parent")) or bool(next_sched),
+                )
             policy.quotaLocked = bool(next_quota_locked)
             self._conn.execute(
                 """
                 UPDATE agent_state
                 SET quota_locked = ?, schedule_locked = ?, grace_remaining_seconds = ?,
-                    policy_json = ?, updated_at = ?
+                    active_warning_level = ?, policy_json = ?, updated_at = ?
                 WHERE id = 1
                 """,
-                (next_quota_locked, next_sched, next_grace, policy.model_dump_json(), utc_iso()),
+                (
+                    next_quota_locked,
+                    next_sched,
+                    next_grace,
+                    next_warn,
+                    policy.model_dump_json(),
+                    utc_iso(),
+                ),
             )
             self._conn.commit()
 
