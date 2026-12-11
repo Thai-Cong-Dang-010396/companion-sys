@@ -768,6 +768,19 @@ class TestSystemDnsAndDohEnforcer(unittest.TestCase):
                 self.assertIn("@('192.168.1.1','fe80::1')", joined)
                 self.assertIn("Remove-ItemProperty", joined)
 
+    def test_resolve_windows_powershell_exe_without_path(self) -> None:
+        import os
+        from unittest.mock import patch
+        from ogk_agent.system_enforcer import _resolve_windows_powershell_exe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            ps_path = fake_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            ps_path.parent.mkdir(parents=True, exist_ok=True)
+            ps_path.write_text("dummy", encoding="utf-8")
+            with patch.dict(os.environ, {"SystemRoot": str(fake_root), "PATH": ""}, clear=False):
+                self.assertEqual(_resolve_windows_powershell_exe(), str(ps_path))
+
 
 try:
     import pydantic as _pydantic  # noqa: F401

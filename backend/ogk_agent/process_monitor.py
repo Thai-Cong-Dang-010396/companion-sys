@@ -471,8 +471,11 @@ def _scan_windows_installed_apps() -> list[dict[str, Any]]:
                 "}"
             )
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+            ps_candidate = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            ps_exe = str(ps_candidate) if ps_candidate.is_file() else (shutil.which("powershell.exe") or "powershell")
             res = subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
                 capture_output=True,
                 text=True,
                 timeout=4.5,

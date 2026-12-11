@@ -341,7 +341,7 @@ def build_weekly_usage_and_reports(
             TopDomainItemSchema(
                 id=f"dom-{idx + 1}",
                 domain=sld,
-                category=classified.category_name,
+                category=str(classified.get("categoryName") or "Chưa phân loại"),
                 queryCount=counts["queries"],
                 blockedCount=counts["blocked"],
             )

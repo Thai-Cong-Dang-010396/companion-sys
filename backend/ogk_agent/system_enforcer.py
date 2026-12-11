@@ -4,6 +4,7 @@ import ipaddress
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -200,11 +201,28 @@ Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS' -Recurs
 """.strip()
 
 
+def _resolve_windows_powershell_exe() -> str:
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    candidate = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+
+
+def _resolve_windows_ipconfig_exe() -> str:
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    candidate = Path(sys_root) / "System32" / "ipconfig.exe"
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("ipconfig.exe") or shutil.which("ipconfig") or "ipconfig"
+
+
 def _run_powershell(script: str, timeout: float = 15.0) -> tuple[int, str, str]:
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    ps_exe = _resolve_windows_powershell_exe()
     proc = subprocess.run(
         [
-            "powershell.exe",
+            ps_exe,
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
@@ -224,11 +242,13 @@ def flush_os_dns_cache() -> bool:
     """Flushes the local OS DNS resolver cache after web filtering / lock changes."""
     try:
         if sys.platform == "win32":
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
-                ["ipconfig", "/flushdns"],
+                [_resolve_windows_ipconfig_exe(), "/flushdns"],
                 capture_output=True,
                 text=True,
                 timeout=5.0,
+                creationflags=creation_flags,
             )
             return proc.returncode == 0
         if sys.platform.startswith("linux"):

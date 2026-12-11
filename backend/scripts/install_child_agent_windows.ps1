@@ -270,6 +270,8 @@ if ($ServiceInstalled -and (Test-Path $ServiceRegPath)) {
     }
     $pathParts += "$env:SystemRoot\system32"
     $pathParts += "$env:SystemRoot"
+    $pathParts += "$env:SystemRoot\System32\Wbem"
+    $pathParts += "$env:SystemRoot\System32\WindowsPowerShell\v1.0"
     $svcEnv = @(
         "PYTHONPATH=$BackendDir",
         "OGK_ENV_FILE=$DataEnvPath",
