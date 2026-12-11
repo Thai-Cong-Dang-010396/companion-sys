@@ -2690,112 +2690,167 @@ export function ParentApp({
             })()}
 
             {/* Card: DNS Proxy 127.0.0.1:53 & SafeSearch Verification */}
-            <div className="bg-white rounded-2xl border border-[#DFEAEE] p-5 shadow-[0_2px_10px_rgba(16,42,67,0.03)] space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
+            <div className="bg-white rounded-2xl border border-[#DFEAEE] p-5 shadow-[0_2px_10px_rgba(16,42,67,0.03)] space-y-4 min-w-0 overflow-hidden">
+              <div className="flex flex-col gap-3">
+                <div className="min-w-0">
                   <h3 className="font-display font-bold text-[15.5px] text-[#102A43] flex items-center gap-2">
-                    <Terminal className="w-4 h-4 text-[#0F766E]" />
+                    <Terminal className="w-4 h-4 text-[#0F766E] shrink-0" />
                     <span>DNS Proxy cục bộ (127.0.0.1:53) &amp; Cưỡng chế SafeSearch</span>
                   </h3>
-                  <p className="text-[12.5px] text-[#64748B] mt-0.5">
+                  <p className="text-[12.5px] text-[#64748B] mt-0.5 leading-relaxed">
                     Lọc tên miền &amp; toàn bộ tên miền con (NXDOMAIN) và ánh xạ công cụ tìm kiếm sang SafeSearch bằng bản ghi CNAME + A.
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-[12px] font-semibold font-mono-num shrink-0">
-                    <span className="w-2 h-2 rounded-full bg-[#10B981]" />
-                    <span>
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-[12px] font-semibold font-mono-num max-w-full break-words">
+                    <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
+                    <span className="min-w-0">
                       {dnsStats?.host ?? '127.0.0.1'}:{dnsStats?.port ?? 53} ·{' '}
                       {dnsStats
-                        ? `${dnsStats.totalQueries} truy vấn / ${dnsStats.blockedQueries} chặn / ${dnsStats.dohBlockedQueries ?? 0} DoH / ${dnsStats.safesearchRewrites} SafeSearch`
+                        ? `${dnsStats.totalQueries} truy vấn · ${dnsStats.blockedQueries} chặn · ${dnsStats.dohBlockedQueries ?? 0} DoH · ${dnsStats.safesearchRewrites} SafeSearch`
                         : 'UDP + TCP + Chống DoH'}
                     </span>
                   </span>
                   {dnsStats?.systemEnforcement && (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#F0FDFA] border border-[#99F6E4] text-[#0F766E] text-[11.5px] font-semibold">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[11.5px] font-semibold max-w-full break-words ${
+                        dnsStats.systemEnforcement.systemDnsEnforced
+                          ? 'bg-[#F0FDFA] border-[#99F6E4] text-[#0F766E]'
+                          : 'bg-[#FFF7ED] border-[#FDBA74] text-[#9A3412]'
+                      }`}
+                    >
                       {dnsStats.systemEnforcement.systemDnsEnforced
                         ? `DNS OS${dnsStats.systemEnforcement.ipv6DnsHandled ? ' (IPv4+IPv6)' : ''} · ${
                             dnsStats.systemEnforcement.dohBrowserPolicyEnforced
-                              ? 'Tắt DoH trình duyệt · '
+                              ? 'Đã tắt DoH trình duyệt · '
                               : ''
                           }Khôi phục khi tắt`
-                        : 'Diệt .exe SHA-256 + DNS proxy'}
+                        : 'Chưa chuyển DNS OS sang 127.0.0.1 (cần quyền SYSTEM/Admin trên máy trẻ)'}
                     </span>
                   )}
                 </div>
               </div>
 
+              {(dnsStats?.bindError || dnsStats?.systemEnforcement?.lastError) && (
+                <div className="rounded-xl border border-[#FECDD3] bg-[#FFF1F2] px-3.5 py-2.5 text-[12px] text-[#9F1239] flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#E11D48]" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold">
+                      Cảnh báo DNS cục bộ trên máy trẻ chưa cưỡng chế đầy đủ:
+                    </div>
+                    <div className="break-words">
+                      {dnsStats?.bindError || dnsStats?.systemEnforcement?.lastError}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Usage guide */}
+              <div className="rounded-xl border border-[#DCE8EB] bg-[#F8FAFC] p-3.5 space-y-2 text-[12.5px] text-[#334155]">
+                <div className="flex items-center gap-2 font-display font-bold text-[#102A43] text-[13px]">
+                  <Info className="w-4 h-4 text-[#0F766E] shrink-0" />
+                  <span>Cách hoạt động &amp; Hướng dẫn sử dụng</span>
+                </div>
+                <ul className="space-y-1.5 list-disc pl-5 leading-relaxed">
+                  <li>
+                    <strong className="text-[#102A43]">Tự động chạy ngầm trên máy trẻ:</strong>{' '}
+                    Khi <code className="font-mono-num bg-white px-1 py-0.5 rounded border border-[#E2E8F0]">OGKAgentService</code> chạy với quyền Administrator/SYSTEM, máy trẻ tự động trỏ DNS về{' '}
+                    <code className="font-mono-num bg-white px-1 py-0.5 rounded border border-[#E2E8F0]">127.0.0.1:53</code>, tắt DNS-over-HTTPS (DoH) &amp; QUIC trên Chrome, Edge, Firefox, Cốc Cốc, Brave và ép kết quả tìm kiếm an toàn.
+                  </li>
+                  <li>
+                    <strong className="text-[#102A43]">Bước 1 — Bật luật ở 6 nhóm phía trên:</strong>{' '}
+                    Chọn <strong>Chặn</strong> (trả <code className="font-mono-num">NXDOMAIN</code> cho cả tên miền chính và tên miền con, VD: <code className="font-mono-num">facebook.com</code>, <code className="font-mono-num">www.facebook.com</code>, <code className="font-mono-num">fbcdn.net</code>) và bật công tắc <strong>SafeSearch &amp; YouTube Hạn chế</strong>.
+                  </li>
+                  <li>
+                    <strong className="text-[#102A43]">Bước 2 — Kiểm tra nhanh bằng công cụ bên dưới:</strong>{' '}
+                    Bấm vào 1 trong 4 thẻ SafeSearch, các mẫu nhanh hoặc nhập tên miền bất kỳ rồi bấm <strong>Kiểm tra nslookup</strong> để xem phản hồi DNS thực tế.
+                  </li>
+                  <li>
+                    <strong className="text-[#102A43]">Lưu ý nếu trình duyệt trên máy trẻ vẫn mở được trang đã chặn:</strong>{' '}
+                    Nếu Chrome/Edge đã mở sẵn trước khi cài Agent hoặc trước khi phụ huynh bấm <strong>Chặn</strong>, hãy đóng hoàn toàn và mở lại trình duyệt (để xóa cache DNS/kết nối cũ) và đảm bảo máy trẻ không bật VPN ngoài.
+                  </li>
+                </ul>
+              </div>
+
               {/* SafeSearch DNS CNAME Mapping Reference */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {SAFESEARCH_PROVIDERS.map((sp) => (
                   <button
                     key={sp.provider}
                     type="button"
                     onClick={() => handleRunDnsTestClick(sp.sampleHost, 'A')}
-                    className="text-left rounded-xl border border-[#E2E8F0] hover:border-[#0F766E] bg-[#F8FAFC] hover:bg-[#F0FDFA]/50 p-3 space-y-1 transition-colors cursor-pointer"
+                    className="min-w-0 text-left rounded-xl border border-[#E2E8F0] hover:border-[#0F766E] bg-[#F8FAFC] hover:bg-[#F0FDFA]/50 p-3 space-y-1 transition-colors cursor-pointer"
                   >
-                    <div className="text-[12px] font-bold text-[#102A43]">
-                      {sp.provider}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12.5px] font-bold text-[#102A43]">
+                        {sp.provider}
+                      </span>
+                      <span className="text-[10.5px] font-semibold text-[#0F766E] shrink-0">
+                        Bấm để thử
+                      </span>
                     </div>
-                    <div className="text-[11px] font-mono-num text-[#0F766E] truncate">
+                    <div className="text-[11.5px] font-mono-num text-[#0F766E] break-all">
                       CNAME → {sp.cnameTarget}
                     </div>
-                    <div className="text-[11px] font-mono-num text-[#64748B]">
+                    <div className="text-[11.5px] font-mono-num text-[#64748B] break-all">
                       A → {sp.ipv4Address} ({sp.sampleHost})
                     </div>
                   </button>
                 ))}
               </div>
 
-              <div className="rounded-xl bg-[#0F172A] text-[#E2E8F0] px-4 py-2.5 text-[12px] font-mono-num flex flex-wrap items-center justify-between gap-2">
-                <span>
+              <div className="rounded-xl bg-[#0F172A] text-[#E2E8F0] px-4 py-2.5 text-[12px] font-mono-num flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <span className="break-all">
                   $ nslookup www.google.com 127.0.0.1
                 </span>
-                <span className="text-[#5EEAD4]">
+                <span className="text-[#5EEAD4] break-all">
                   → forcesafesearch.google.com (216.239.38.120)
                 </span>
               </div>
 
               {/* Live DNS Query Tester */}
-              <div className="rounded-xl border border-[#E2E8F0] bg-[#FAFDFE] p-4 space-y-3">
-                <div className="flex flex-col sm:flex-row gap-2">
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#FAFDFE] p-4 space-y-3 min-w-0">
+                <div className="flex flex-col sm:flex-row gap-2 min-w-0">
                   <input
                     type="text"
                     value={dnsQueryDomain}
                     onChange={(e) => setDnsQueryDomain(e.target.value)}
-                    placeholder="Nhập tên miền cần kiểm tra (VD: play.roblox.com, www.google.com, hust.edu.vn)..."
-                    className="flex-1 rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2 text-[13.5px] font-mono-num text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                    placeholder="Nhập tên miền cần kiểm tra (VD: facebook.com, play.roblox.com, www.google.com)..."
+                    className="flex-1 min-w-0 rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2 text-[13.5px] font-mono-num text-[#102A43] focus:outline-none focus:border-[#0F766E]"
                   />
-                  <select
-                    value={dnsQueryType}
-                    onChange={(e) =>
-                      setDnsQueryType(e.target.value as 'A' | 'AAAA' | 'CNAME')
-                    }
-                    aria-label="Loại bản ghi DNS"
-                    className="rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[13px] font-mono-num font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E]"
-                  >
-                    <option value="A">A</option>
-                    <option value="CNAME">CNAME</option>
-                    <option value="AAAA">AAAA</option>
-                  </select>
-                  <button
-                    type="button"
-                    disabled={dnsTestBusy || !onTestDns}
-                    onClick={() => handleRunDnsTestClick()}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[13px] font-semibold cursor-pointer disabled:opacity-60 shrink-0"
-                  >
-                    {dnsTestBusy ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Search className="w-4 h-4" />
-                    )}
-                    <span>Kiểm tra nslookup</span>
-                  </button>
+                  <div className="flex gap-2 shrink-0">
+                    <select
+                      value={dnsQueryType}
+                      onChange={(e) =>
+                        setDnsQueryType(e.target.value as 'A' | 'AAAA' | 'CNAME')
+                      }
+                      aria-label="Loại bản ghi DNS"
+                      className="rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[13px] font-mono-num font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                    >
+                      <option value="A">A</option>
+                      <option value="CNAME">CNAME</option>
+                      <option value="AAAA">AAAA</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={dnsTestBusy || !onTestDns}
+                      onClick={() => handleRunDnsTestClick()}
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[13px] font-semibold cursor-pointer disabled:opacity-60 shrink-0"
+                    >
+                      {dnsTestBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Search className="w-4 h-4" />
+                      )}
+                      <span>Kiểm tra nslookup</span>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] min-w-0">
                   <span className="text-[#64748B] font-medium">Mẫu nhanh:</span>
                   {[
+                    { domain: 'www.facebook.com', label: 'www.facebook.com (mạng xã hội)' },
                     { domain: 'play.roblox.com', label: 'play.roblox.com (game/sub)' },
                     { domain: 'www.google.com', label: 'www.google.com (SafeSearch)' },
                     { domain: 'cloudflare-dns.com', label: 'cloudflare-dns.com (DoH)' },
@@ -2807,7 +2862,7 @@ export function ParentApp({
                       key={sample.domain}
                       type="button"
                       onClick={() => handleRunDnsTestClick(sample.domain, 'A')}
-                      className="px-2.5 py-1 rounded-lg bg-white hover:bg-[#F0FDFA] border border-[#CBD5E1] text-[#334155] font-mono-num cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-white hover:bg-[#F0FDFA] border border-[#CBD5E1] text-[#334155] font-mono-num cursor-pointer max-w-full break-all text-left"
                     >
                       {sample.label}
                     </button>
@@ -2816,7 +2871,7 @@ export function ParentApp({
 
                 {dnsTestResult && (
                   <div
-                    className={`rounded-xl border p-3.5 space-y-2 text-[12.5px] ${
+                    className={`rounded-xl border p-3.5 space-y-2 text-[12.5px] min-w-0 ${
                       dnsTestResult.action === 'block'
                         ? 'bg-[#FFF1F2] border-[#FDA4AF] text-[#881337]'
                         : dnsTestResult.action === 'safesearch'
@@ -2824,9 +2879,9 @@ export function ParentApp({
                         : 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
                     }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 font-mono-num font-bold">
-                        <span>{dnsTestResult.domain}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 font-mono-num font-bold min-w-0">
+                        <span className="break-all">{dnsTestResult.domain}</span>
                         <span className="px-2 py-0.5 rounded bg-white/80 text-[11px]">
                           RCODE: {dnsTestResult.wireResponse?.rcodeLabel ?? dnsTestResult.rcode}
                         </span>
@@ -2834,7 +2889,7 @@ export function ParentApp({
                           Nhóm: {dnsTestResult.categoryName}
                         </span>
                         {dnsTestResult.subdomainInherited && (
-                          <span className="px-2 py-0.5 rounded bg-white/90 text-[11px]">
+                          <span className="px-2 py-0.5 rounded bg-white/90 text-[11px] break-all">
                             Kế thừa tên miền con từ {dnsTestResult.matchedRuleDomain}
                           </span>
                         )}
@@ -2844,7 +2899,7 @@ export function ParentApp({
                           </span>
                         )}
                       </div>
-                      <span className="font-bold uppercase text-[11px]">
+                      <span className="font-bold uppercase text-[11px] shrink-0">
                         {dnsTestResult.action === 'block'
                           ? 'ĐÃ CHẶN'
                           : dnsTestResult.action === 'safesearch'
@@ -2852,12 +2907,12 @@ export function ParentApp({
                           : 'CHO PHÉP'}
                       </span>
                     </div>
-                    <p>{dnsTestResult.reason}</p>
+                    <p className="break-words">{dnsTestResult.reason}</p>
                     {dnsTestResult.wireResponse &&
                       dnsTestResult.wireResponse.answers.length > 0 && (
-                        <div className="rounded-lg bg-white/80 border border-black/10 p-2 font-mono-num text-[11.5px] space-y-0.5">
+                        <div className="rounded-lg bg-white/80 border border-black/10 p-2 font-mono-num text-[11.5px] space-y-0.5 overflow-x-auto">
                           {dnsTestResult.wireResponse.answers.map((ans, idx) => (
-                            <div key={`ans-${idx}`}>
+                            <div key={`ans-${idx}`} className="break-all">
                               {ans.name} &nbsp; {ans.ttl} &nbsp; IN &nbsp; {ans.type} &nbsp;{' '}
                               <strong>{ans.value}</strong>
                             </div>
@@ -2869,9 +2924,9 @@ export function ParentApp({
               </div>
 
               {/* 6-Group Suggested Dataset (60) + 50/20 Benchmark */}
-              <div className="rounded-xl border border-[#DCE8EB] bg-[#F8FAFC] p-4 space-y-3">
+              <div className="rounded-xl border border-[#DCE8EB] bg-[#F8FAFC] p-4 space-y-3 min-w-0">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
+                  <div className="min-w-0">
                     <div className="font-display font-bold text-[14px] text-[#102A43]">
                       Bộ dữ liệu kiểm thử lọc web 6 nhóm (60 mục gợi ý) &amp; Kiểm chuẩn 50/20
                     </div>
@@ -2883,7 +2938,7 @@ export function ParentApp({
                     type="button"
                     disabled={dnsBenchmarkBusy || !onRunDnsBenchmark}
                     onClick={handleRunBenchmarkClick}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#102A43] hover:bg-[#1E3A8A] text-white text-[13px] font-semibold cursor-pointer disabled:opacity-60 shrink-0"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#102A43] hover:bg-[#1E3A8A] text-white text-[13px] font-semibold cursor-pointer disabled:opacity-60 shrink-0 self-start sm:self-center"
                   >
                     {dnsBenchmarkBusy && (
                       <Loader2 className="w-4 h-4 animate-spin" />

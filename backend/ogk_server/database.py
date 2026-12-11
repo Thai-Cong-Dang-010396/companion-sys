@@ -109,6 +109,7 @@ class DatabaseManager:
                 "category_budgets_json": "TEXT",
                 "category_usage_seconds_json": "TEXT",
                 "active_category": "VARCHAR(40)",
+                "dns_stats_json": "TEXT",
             },
         }
         with self.engine.begin() as conn:

@@ -622,7 +622,8 @@ class TestSystemDnsAndDohEnforcer(unittest.TestCase):
         apply_ps = build_windows_apply_dns_script(ipv6_proxy_listening=True)
         self.assertIn("AddressFamily IPv4", apply_ps)
         self.assertIn("AddressFamily IPv6", apply_ps)
-        self.assertIn("@('127.0.0.1', '::1')", apply_ps)
+        self.assertIn("@('127.0.0.1')", apply_ps)
+        self.assertIn("@('::1')", apply_ps)
         self.assertIn("ipconfig /flushdns", apply_ps)
 
         cmds = build_windows_restore_dns_commands(
@@ -657,12 +658,38 @@ class TestSystemDnsAndDohEnforcer(unittest.TestCase):
             "Microsoft\\Edge",
             "BraveSoftware\\Brave-Browser",
             "Policies\\Chromium",
+            "CocCoc\\Browser",
+            "Opera Software",
+            "Policies\\Vivaldi",
             "BuiltInDnsClientEnabled",
             "DnsOverHttpsMode",
+            "QuicAllowed",
+            "EnableAutoDoh",
             "Firefox\\DNSOverHTTPS",
         ):
             self.assertIn(marker, doh_ps)
             self.assertIn(marker, clear_ps)
+
+        # Verify Facebook and companion social CDN domains are all blocked when social='block'
+        proxy = LocalDnsProxyServer(
+            policy_provider=lambda: DnsPolicyConfig(
+                age_tier="12-14",
+                category_policies={"social": "block"},
+            )
+        )
+        for social_host in (
+            "facebook.com",
+            "www.facebook.com",
+            "m.facebook.com",
+            "static.xx.fbcdn.net",
+            "connect.facebook.net",
+            "fb.com",
+            "m.me",
+            "tiktokcdn.com",
+        ):
+            dec = proxy.evaluate_domain(social_host, DNS_TYPE_A)
+            self.assertEqual(dec["action"], "block", social_host)
+            self.assertEqual(dec["categoryId"], "social", social_host)
 
     def test_windows_apply_preserves_original_backup_and_restore_cleans_up(self) -> None:
         import json
@@ -1375,6 +1402,46 @@ class TestStrictDeviceLockdown(unittest.TestCase):
             self.assertEqual(custom_rule.category, "Học tập")
             self.assertFalse(custom_rule.enabled)
             self.assertEqual(custom_rule.source, "parent_custom")
+
+    def test_refresh_401_clears_stale_credentials_keeping_policy(self) -> None:
+        import httpx
+        from ogk_agent.config import AgentSettings
+        from ogk_agent.local_store import AgentLocalStore
+        from ogk_agent.sync_worker import AgentSyncWorker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = AgentLocalStore(root / "agent_401.db")
+            try:
+                store.save_credentials(
+                    device_id="dev-stale-1",
+                    device_fingerprint="fp-stale",
+                    access_token="old-access-token",
+                    refresh_token="old-refresh-token",
+                    policy_version=5,
+                    child_id="child-1",
+                    policy_hmac_key="hmac-123",
+                )
+                self.assertEqual(store.get_state_row()["access_token"], "old-access-token")
+
+                def _handler(request: httpx.Request) -> httpx.Response:
+                    return httpx.Response(401, json={"detail": "Refresh token invalid"})
+
+                transport = httpx.MockTransport(_handler)
+                async def _run() -> bool:
+                    async with httpx.AsyncClient(base_url="https://127.0.0.1:8443", transport=transport) as client:
+                        settings = AgentSettings(OGK_LOCAL_TOKEN="test-local-token")
+                        worker = AgentSyncWorker(store, settings, http_client=client)
+                        return await worker.refresh_tokens(client=client)
+
+                refreshed = asyncio.run(_run())
+                self.assertFalse(refreshed)
+                after = store.get_state_row()
+                self.assertEqual(after["access_token"], "")
+                self.assertEqual(after["refresh_token"], "")
+                self.assertEqual(int(after["policy_version"]), 5)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

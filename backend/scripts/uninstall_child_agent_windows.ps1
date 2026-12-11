@@ -84,11 +84,16 @@ if ($PythonExe) {
         "HKLM:\SOFTWARE\Policies\Google\Chrome",
         "HKLM:\SOFTWARE\Policies\Microsoft\Edge",
         "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave-Browser",
-        "HKLM:\SOFTWARE\Policies\Chromium"
+        "HKLM:\SOFTWARE\Policies\Chromium",
+        "HKLM:\SOFTWARE\Policies\CocCoc\Browser",
+        "HKLM:\SOFTWARE\Policies\Opera Software",
+        "HKLM:\SOFTWARE\Policies\Vivaldi"
     )) {
         Remove-ItemProperty -Path $p -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
         Remove-ItemProperty -Path $p -Name "BuiltInDnsClientEnabled" -ErrorAction SilentlyContinue
+        Remove-ItemProperty -Path $p -Name "QuicAllowed" -ErrorAction SilentlyContinue
     }
+    Remove-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters" -Name "EnableAutoDoh" -ErrorAction SilentlyContinue
     Remove-Item -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" -Recurse -Force -ErrorAction SilentlyContinue
 }
 

@@ -38,6 +38,13 @@ if (-not (Test-Path $PythonExe)) {
 $PythonDir = Split-Path -Parent $PythonExe
 $VenvRoot = Split-Path -Parent $PythonDir
 $PyWin32Sys32 = Join-Path $VenvRoot "Lib\site-packages\pywin32_system32"
+$BasePythonDir = ""
+try {
+    $BasePythonDir = (& $PythonExe -c "import sys; print(sys.base_prefix)" 2>$null | Out-String).Trim()
+} catch {
+    $BasePythonDir = ""
+}
+$script:LastAgentProbeError = "Chua kiem tra"
 
 function Write-Utf8NoBom {
     param(
@@ -69,6 +76,26 @@ function Stop-ProcessOnTcpPort {
     }
 }
 
+function Stop-ExistingAgentProcesses {
+    try {
+        $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ProcessId -ne $PID -and $_.CommandLine -and (
+                $_.CommandLine -match "ogk_agent\.windows_service" -or
+                $_.CommandLine -match "OgkAgentWindowsService" -or
+                $_.CommandLine -match "serve_child_ui\.mjs"
+            )
+        }
+        foreach ($p in $procs) {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+        if ($procs) {
+            Start-Sleep -Milliseconds 600
+        }
+    } catch {
+        # Fallback silently if CIM is unavailable
+    }
+}
+
 function Test-AgentHealthAndAuth {
     param(
         [int]$Port,
@@ -77,12 +104,24 @@ function Test-AgentHealthAndAuth {
     try {
         $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -Method Get -TimeoutSec 2
         if ($h.status -ne "ok") {
+            $script:LastAgentProbeError = "/health tra ve trang thai '$($h.status)'"
             return $false
         }
-        $headers = @{ "X-OGK-Local-Token" = $Token }
-        $s = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/agent/status" -Method Get -Headers $headers -TimeoutSec 3
-        return ($null -ne $s)
     } catch {
+        $script:LastAgentProbeError = "Khong ket noi duoc http://127.0.0.1:$Port/health ($($_.Exception.Message))"
+        return $false
+    }
+    try {
+        $headers = @{ "X-OGK-Local-Token" = $Token }
+        $s = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/agent/status" -Method Get -Headers $headers -TimeoutSec 4
+        if ($null -eq $s) {
+            $script:LastAgentProbeError = "/api/v1/agent/status tra ve rong"
+            return $false
+        }
+        $script:LastAgentProbeError = ""
+        return $true
+    } catch {
+        $script:LastAgentProbeError = "/api/v1/agent/status loi ($($_.Exception.Message))"
         return $false
     }
 }
@@ -91,7 +130,7 @@ function Wait-ForAgentReady {
     param(
         [int]$Port,
         [string]$Token,
-        [int]$TimeoutSeconds = 15
+        [int]$TimeoutSeconds = 25
     )
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
@@ -162,26 +201,40 @@ foreach ($taskName in @("OGKAgentServiceTask", "OGKChildUI")) {
     & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
 }
 $existingSvc = Get-Service -Name "OGKAgentService" -ErrorAction SilentlyContinue
-if ($existingSvc -and $existingSvc.Status -ne "Stopped") {
-    Stop-Service -Name "OGKAgentService" -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
+if ($existingSvc) {
+    if ($existingSvc.Status -ne "Stopped") {
+        Stop-Service -Name "OGKAgentService" -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
+    & sc.exe delete OGKAgentService 2>$null | Out-Null
+    Start-Sleep -Milliseconds 800
 }
 Stop-ProcessOnTcpPort -Port 17890
 if (-not $SkipFrontend) {
     Stop-ProcessOnTcpPort -Port $FrontendPort
 }
+Stop-ExistingAgentProcesses
 
 Write-Host "[OGK] Cai dat va khoi dong OGKAgentService (quyen SYSTEM)..." -ForegroundColor Cyan
+$ServiceInstalled = $false
 Push-Location $BackendDir
 try {
-    & $PythonExe -m ogk_agent.windows_service --startup auto install
+    & $PythonExe -m ogk_agent.windows_service --startup auto install 2>&1 | Out-Host
+    if ($LASTEXITCODE -eq 0) {
+        $ServiceInstalled = $true
+    }
+} catch {
+    Write-Warning "[OGK] Khong cai dat duoc Windows Service (pywin32): $($_.Exception.Message)"
 } finally {
     Pop-Location
 }
 
 $ServiceRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\OGKAgentService"
-if (Test-Path $ServiceRegPath) {
+if ($ServiceInstalled -and (Test-Path $ServiceRegPath)) {
     $pathParts = @($PythonDir)
+    if ($BasePythonDir -and ($BasePythonDir -ne $PythonDir)) {
+        $pathParts += $BasePythonDir
+    }
     if (Test-Path $PyWin32Sys32) {
         $pathParts += $PyWin32Sys32
     }
@@ -201,37 +254,53 @@ if (Test-Path $ServiceRegPath) {
         New-ItemProperty -Path $ParamsPath -Name "PythonPath" -PropertyType String -Value $BackendDir -Force | Out-Null
     }
     & sc.exe failure OGKAgentService reset= 60 actions= restart/5000/restart/10000/restart/30000 | Out-Null
-}
 
-Push-Location $BackendDir
-try {
-    & $PythonExe -m ogk_agent.windows_service start 2>&1 | Out-Host
-} catch {
-    Write-Warning "[OGK] Windows SCM bao loi khi Start OGKAgentService: $($_.Exception.Message)"
-} finally {
-    Pop-Location
-}
+    Push-Location $BackendDir
+    try {
+        & $PythonExe -m ogk_agent.windows_service start 2>&1 | Out-Host
+    } catch {
+        Write-Warning "[OGK] Windows SCM bao loi khi Start OGKAgentService: $($_.Exception.Message)"
+    } finally {
+        Pop-Location
+    }
 
-$AgentReady = Wait-ForAgentReady -Port 17890 -Token $LocalToken -TimeoutSeconds 15
+    $AgentReady = Wait-ForAgentReady -Port 17890 -Token $LocalToken -TimeoutSeconds 20
+} else {
+    $AgentReady = $false
+}
 
 if (-not $AgentReady) {
-    Write-Warning "[OGK] OGKAgentService khong phan hoi qua pythonservice.exe; chuyen sang Task Scheduler SYSTEM (run-local)..."
+    Write-Warning "[OGK] OGKAgentService khong phan hoi qua pythonservice.exe ($($script:LastAgentProbeError)); chuyen sang Task Scheduler SYSTEM (run-local)..."
     Stop-Service -Name "OGKAgentService" -Force -ErrorAction SilentlyContinue
     & sc.exe delete OGKAgentService 2>$null | Out-Null
     Stop-ProcessOnTcpPort -Port 17890
+    Stop-ExistingAgentProcesses
 
-    $RunnerCmd = "set PYTHONPATH=$BackendDir&& set OGK_ENV_FILE=$DataEnvPath&& set PYTHONUNBUFFERED=1&& `"$PythonExe`" -m ogk_agent.windows_service run-local"
-    $AgentAction = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c $RunnerCmd" -WorkingDirectory $BackendDir
+    $AgentLauncherCmd = Join-Path $DataDir "run_agent_service.cmd"
+    $LauncherBody = @"
+@echo off
+set "PYTHONPATH=$BackendDir"
+set "OGK_ENV_FILE=$DataEnvPath"
+set "OGK_LOCAL_TOKEN=$LocalToken"
+set "OGK_AGENT_SERVER_URL=$ServerUrl"
+set "PYTHONUNBUFFERED=1"
+cd /d "$BackendDir"
+"$PythonExe" -m ogk_agent.windows_service run-local
+"@
+    Write-Utf8NoBom -Path $AgentLauncherCmd -Content $LauncherBody
+
+    $AgentAction = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$AgentLauncherCmd`"" -WorkingDirectory $BackendDir
     $AgentTrigger = New-ScheduledTaskTrigger -AtStartup
     $AgentPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
     $AgentSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName "OGKAgentServiceTask" -Action $AgentAction -Trigger $AgentTrigger -Principal $AgentPrincipal -Settings $AgentSettings -Force | Out-Null
     Start-ScheduledTask -TaskName "OGKAgentServiceTask"
 
-    $AgentReady = Wait-ForAgentReady -Port 17890 -Token $LocalToken -TimeoutSeconds 15
+    $AgentReady = Wait-ForAgentReady -Port 17890 -Token $LocalToken -TimeoutSeconds 25
 }
 
 if (-not $AgentReady) {
+    Write-Host "[OGK] Chi tiet kiem tra cuoi: $($script:LastAgentProbeError)" -ForegroundColor Yellow
     $AgentLogPath = Join-Path $LogDir "agent_service.log"
     if (Test-Path $AgentLogPath) {
         Write-Host "--- Log gan nhat ($AgentLogPath) ---" -ForegroundColor Yellow
@@ -331,6 +400,8 @@ shell.Run cmd, 0, False
     }
 }
 
+& ipconfig /flushdns 2>$null | Out-Null
 Write-Host "[OGK] Hoan tat kich hoat Agent + giao dien localhost:$FrontendPort." -ForegroundColor Green
+Write-Host "  Luu y: Neu Edge/Chrome dang mo san truoc khi cai dat, hay dong va mo lai trinh duyet 1 lan de ap dung ngay tat DoH/QUIC." -ForegroundColor Yellow
 Write-Host "  Kiem tra DNS: nslookup www.google.com 127.0.0.1"
 Write-Host "  Kiem tra DoH: nslookup cloudflare-dns.com 127.0.0.1"

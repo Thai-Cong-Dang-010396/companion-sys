@@ -54,6 +54,7 @@ from ogk_shared.schemas import (
     ChildRequestSchema,
     DeviceSummaryInfoSchema,
     DiscoveredAppSchema,
+    DnsProxyStatsSchema,
     OgkStateSnapshotSchema,
     ParentReportSummarySchema,
     PolicyBundleSchema,
@@ -1233,6 +1234,12 @@ def build_state_snapshot(
         activeCategory=getattr(device, "active_category", None),  # type: ignore[arg-type]
         tasks=tasks,
     )
+    raw_dns_stats = getattr(device, "dns_stats_json", None)
+    if raw_dns_stats:
+        try:
+            snapshot.dnsStats = DnsProxyStatsSchema.model_validate_json(raw_dns_stats)
+        except Exception:
+            pass
     hmac_key = resolve_device_hmac_key(None, device, settings)
     signed_at = utc_iso()
     snapshot.signedAt = signed_at

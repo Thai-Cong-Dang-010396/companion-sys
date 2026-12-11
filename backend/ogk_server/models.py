@@ -151,6 +151,7 @@ class Device(Base):
     category_budgets_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     category_usage_seconds_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     active_category: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    dns_stats_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now
     )

@@ -23,7 +23,7 @@ from ogk_agent.dns_proxy import LocalDnsProxyServer
 from ogk_agent.local_api import create_agent_local_app
 from ogk_agent.local_store import AgentLocalStore, new_idempotency_key
 from ogk_agent.process_monitor import (
-    discover_installed_and_running_apps,
+    discover_installed_and_running_apps,  # noqa: F401
     scan_and_enforce_processes,  # noqa: F401
 )
 from ogk_agent.sync_worker import AgentSyncWorker, build_dns_policy_from_store
@@ -46,7 +46,9 @@ _RESTORE_LOCK = threading.Lock()
 
 def _configure_service_logging() -> Path | None:
     log_file: Path | None = None
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler())
     try:
         log_dir = default_agent_data_dir() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -208,19 +210,14 @@ async def _run_agent_runtime() -> None:
         settings.resolved_db_path,
         encryption_key=settings.resolved_local_encryption_key(),
     )
-    try:
-        discovered = discover_installed_and_running_apps()
-        if discovered:
-            store.merge_discovered_apps(discovered)
-    except Exception:
-        logger.debug("Initial OS app discovery skipped/failed", exc_info=True)
     dns_proxy = _create_dns_proxy(store, settings)
-    worker = AgentSyncWorker(store, settings, dns_proxy=dns_proxy)
+    enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
+    worker = AgentSyncWorker(
+        store, settings, dns_proxy=dns_proxy, enforcer=enforcer
+    )
     app = create_agent_local_app(
         settings=settings, store=store, sync_worker=worker, dns_proxy=dns_proxy
     )
-
-    enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
     atexit.register(
         _safe_restore_system_dns,
         enforcer,
@@ -230,22 +227,23 @@ async def _run_agent_runtime() -> None:
     )
 
     if settings.dns_enabled:
-        await dns_proxy.start()
-        if settings.system_dns_enforce:
-            _apply_system_enforcement(enforcer, dns_proxy, settings)
-        else:
-            dns_proxy.system_enforcement_status = {
-                **enforcer.get_status(),
-                "processKillEnabled": bool(settings.enforce_process_kill),
-                "nativeBlockPopupEnabled": bool(settings.native_block_popup),
-                "blockDohEndpoints": bool(settings.block_doh_endpoints),
-            }
+        try:
+            await dns_proxy.start()
+        except Exception as exc:
+            logger.warning("Initial DNS proxy start failed (will retry): %s", exc)
+        dns_proxy.system_enforcement_status = {
+            **enforcer.get_status(),
+            "processKillEnabled": bool(settings.enforce_process_kill),
+            "nativeBlockPopupEnabled": bool(settings.native_block_popup),
+            "blockDohEndpoints": bool(settings.block_doh_endpoints),
+        }
 
     uvicorn_config = uvicorn.Config(
         app,
         host=settings.resolved_host,
         port=settings.port,
         log_level="info",
+        log_config=None,
     )
     server = uvicorn.Server(uvicorn_config)
 
@@ -265,8 +263,16 @@ async def _run_agent_runtime() -> None:
                 pass
 
     async def _serve_http() -> None:
+        logger.info(
+            "Starting OGK-Agent local HTTP API on http://%s:%s",
+            settings.resolved_host,
+            settings.port,
+        )
         try:
             await server.serve()
+        except Exception:
+            logger.exception("OGK-Agent local HTTP API failed")
+            raise
         finally:
             worker.stop()
 
@@ -454,15 +460,14 @@ if sys.platform == "win32":
                 settings.resolved_db_path,
                 encryption_key=settings.resolved_local_encryption_key(),
             )
-            try:
-                discovered = discover_installed_and_running_apps()
-                if discovered:
-                    store.merge_discovered_apps(discovered)
-            except Exception:
-                logger.debug("Initial Windows service OS app discovery failed", exc_info=True)
             self._dns_proxy = _create_dns_proxy(store, settings)
             self._enforcer = SystemDnsAndDohEnforcer(settings.resolved_db_path.parent)
-            self._worker = AgentSyncWorker(store, settings, dns_proxy=self._dns_proxy)
+            self._worker = AgentSyncWorker(
+                store,
+                settings,
+                dns_proxy=self._dns_proxy,
+                enforcer=self._enforcer,
+            )
             app = create_agent_local_app(
                 settings=settings,
                 store=store,
@@ -474,6 +479,7 @@ if sys.platform == "win32":
                 host=settings.resolved_host,
                 port=settings.port,
                 log_level="info",
+                log_config=None,
             )
             self._uvicorn_server = uvicorn.Server(config)
             self._uvicorn_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
@@ -481,8 +487,16 @@ if sys.platform == "win32":
             async def _serve_service_http() -> None:
                 assert self._uvicorn_server is not None
                 assert self._worker is not None
+                logger.info(
+                    "Starting OGKAgentService local HTTP API on http://%s:%s",
+                    settings.resolved_host,
+                    settings.port,
+                )
                 try:
                     await self._uvicorn_server.serve()
+                except Exception:
+                    logger.exception("OGKAgentService local HTTP API failed")
+                    raise
                 finally:
                     self._worker.stop()
 
@@ -490,11 +504,16 @@ if sys.platform == "win32":
                 assert self._worker is not None
                 assert self._enforcer is not None
                 if settings.dns_enabled and self._dns_proxy is not None:
-                    await self._dns_proxy.start()
-                    if settings.system_dns_enforce:
-                        _apply_system_enforcement(
-                            self._enforcer, self._dns_proxy, settings
-                        )
+                    try:
+                        await self._dns_proxy.start()
+                    except Exception as exc:
+                        logger.warning("Initial DNS proxy start failed (will retry): %s", exc)
+                    self._dns_proxy.system_enforcement_status = {
+                        **self._enforcer.get_status(),
+                        "processKillEnabled": bool(settings.enforce_process_kill),
+                        "nativeBlockPopupEnabled": bool(settings.native_block_popup),
+                        "blockDohEndpoints": bool(settings.block_doh_endpoints),
+                    }
                 try:
                     await asyncio.gather(
                         _serve_service_http(),

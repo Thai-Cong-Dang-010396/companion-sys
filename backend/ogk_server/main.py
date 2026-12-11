@@ -2589,6 +2589,13 @@ def create_server_app(
             device.category_usage_seconds_json = json.dumps(
                 body.categoryUsageSeconds, ensure_ascii=False
             )
+        prev_dns_stats_raw = getattr(device, "dns_stats_json", None)
+        dns_stats_changed = False
+        if body.dnsStats is not None:
+            new_dns_stats_raw = body.dnsStats.model_dump_json()
+            if new_dns_stats_raw != prev_dns_stats_raw:
+                device.dns_stats_json = new_dns_stats_raw
+                dns_stats_changed = True
 
         pending_rows = (
             db.query(RemoteCommandModel)
@@ -2642,6 +2649,7 @@ def create_server_app(
             )
         if (
             apps_changed
+            or dns_stats_changed
             or prev_quota_locked != bool(device.quota_locked)
             or prev_schedule_locked != bool(device.schedule_locked)
             or prev_tamper != int(device.clock_tamper_count or 0)

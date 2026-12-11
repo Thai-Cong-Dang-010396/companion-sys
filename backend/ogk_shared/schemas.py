@@ -837,6 +837,7 @@ class HeartbeatRequest(BaseModel):
     activeCategory: AppCategory | None = None
     activeProcesses: list[str] = Field(default_factory=list)
     discoveredApps: list[DiscoveredAppSchema] = Field(default_factory=list)
+    dnsStats: DnsProxyStatsSchema | None = None
     ts: str = Field(default_factory=utc_iso)
 
 

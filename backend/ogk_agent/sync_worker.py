@@ -21,6 +21,10 @@ from ogk_agent.process_monitor import (
     scan_and_enforce_processes,
     show_native_block_dialog,
 )
+from ogk_agent.system_enforcer import (
+    SystemDnsAndDohEnforcer,
+    flush_os_dns_cache,
+)
 from ogk_shared.crypto_utils import (
     CertificatePinningError,
     verify_cert_pin,
@@ -34,6 +38,7 @@ from ogk_shared.schemas import (
     BatchSyncResponse,
     BlockedProcessPopupSchema,
     DiscoveredAppSchema,
+    DnsProxyStatsSchema,
     EnrollmentPairRequest,
     EnrollmentPairResponse,
     HeartbeatRequest,
@@ -109,11 +114,13 @@ class AgentSyncWorker:
         settings: AgentSettings,
         http_client: httpx.AsyncClient | None = None,
         dns_proxy: LocalDnsProxyServer | None = None,
+        enforcer: SystemDnsAndDohEnforcer | None = None,
     ) -> None:
         self.store = store
         self.settings = settings
         self._external_client = http_client
         self.dns_proxy = dns_proxy
+        self._enforcer = enforcer
         self._stop_requested = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
@@ -126,6 +133,60 @@ class AgentSyncWorker:
         self._last_discovery_mono: float = -1e9
         self._force_rescan_next: bool = False
         self._applied_cmd_ids: list[str] = []
+        self._last_system_enforce_mono: float = -1e9
+
+    @staticmethod
+    def _dns_policy_signature(policy: PolicyBundleSchema) -> tuple[Any, ...]:
+        cats = tuple(sorted((wc.id, wc.policy.value) for wc in (policy.webCategories or [])))
+        return (
+            bool(policy.safeSearchEnabled),
+            bool(policy.lockedByParent),
+            bool(policy.limitPausedToday),
+            bool(policy.quotaLocked),
+            cats,
+        )
+
+    def _schedule_flush_dns_cache(self) -> None:
+        if self._loop is not None:
+            try:
+                self._loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(asyncio.to_thread(flush_os_dns_cache))
+                )
+                return
+            except RuntimeError:
+                pass
+        threading.Thread(target=flush_os_dns_cache, daemon=True).start()
+
+    async def _ensure_dns_enforcement_once(self) -> None:
+        if self.dns_proxy is None or not self.settings.dns_enabled:
+            return
+        if not self.dns_proxy.running:
+            try:
+                await self.dns_proxy.start()
+            except Exception:
+                return
+        if not self.dns_proxy.running or not self.settings.system_dns_enforce or self._enforcer is None:
+            return
+        now_mono = time.monotonic()
+        curr_status = self._enforcer.get_status()
+        if curr_status.get("systemDnsEnforced") and (now_mono - self._last_system_enforce_mono < 60.0):
+            return
+        try:
+            res = await asyncio.to_thread(
+                self._enforcer.apply,
+                dns_port=self.dns_proxy.bound_port or self.settings.dns_port,
+                dns_proxy_running=self.dns_proxy.running,
+                ipv6_proxy_listening=self.dns_proxy.ipv6_listening,
+            )
+            self._last_system_enforce_mono = time.monotonic()
+            self.dns_proxy.system_enforcement_status = {
+                **res,
+                "processKillEnabled": bool(self.settings.enforce_process_kill),
+                "nativeBlockPopupEnabled": bool(self.settings.native_block_popup),
+                "blockDohEndpoints": bool(self.settings.block_doh_endpoints),
+            }
+        except Exception:
+            logger.debug("Periodic DNS/DoH enforcement check failed", exc_info=True)
 
     async def refresh_discovered_apps(self, *, force: bool = False) -> list[dict[str, Any]]:
         now_mono = time.monotonic()
@@ -261,6 +322,13 @@ class AgentSyncWorker:
                     deviceId=device_id, refreshToken=refresh_token
                 ).model_dump(),
             )
+            if resp.status_code in (401, 403, 404):
+                logger.warning(
+                    "Refresh token rejected by server (HTTP %s); clearing stale pairing credentials so device can re-pair.",
+                    resp.status_code,
+                )
+                self.store.clear_credentials()
+                return False
             if resp.status_code != 200:
                 return False
             refreshed = TokenRefreshResponse.model_validate(resp.json())
@@ -312,7 +380,10 @@ class AgentSyncWorker:
                     raise ValueError(
                         "Invalid HMAC-SHA256 policy signature; tampered policy rejected."
                     )
+            prev_sig = self._dns_policy_signature(self.store.get_policy())
             self.store.save_policy(bundle, signature_valid=True)
+            if self._dns_policy_signature(bundle) != prev_sig:
+                await asyncio.to_thread(flush_os_dns_cache)
             return bundle
         finally:
             if owns_client:
@@ -396,14 +467,17 @@ class AgentSyncWorker:
         if not already_applied:
             if cmd_type == "lock_now":
                 self.store.set_locked_by_parent(True)
+                self._schedule_flush_dns_cache()
                 self._wake_loops()
             elif cmd_type == "unlock":
                 self.store.set_locked_by_parent(False)
+                self._schedule_flush_dns_cache()
             elif cmd_type == "add_minutes_15":
                 if not already_synced_via_pull:
                     self.store.add_bonus_minutes(15)
             elif cmd_type == "pause_today":
                 self.store.set_limit_paused_today(True)
+                self._schedule_flush_dns_cache()
             elif cmd_type == "wipe_child_data":
                 self.store.wipe_child_data()
             elif cmd_type == "rescan_apps":
@@ -543,6 +617,26 @@ class AgentSyncWorker:
             else AgentServiceStatus.RUNNING
         )
 
+        dns_stats_payload: DnsProxyStatsSchema | None = None
+        if self.dns_proxy is not None:
+            try:
+                raw_dns_stats = self.dns_proxy.get_stats()
+                if self._enforcer is not None:
+                    live_enf = self._enforcer.get_status()
+                    merged_enf = dict(raw_dns_stats.get("systemEnforcement") or {})
+                    if not merged_enf:
+                        merged_enf = live_enf
+                    else:
+                        merged_enf["backupPresent"] = live_enf.get("backupPresent", False)
+                        merged_enf["isElevated"] = live_enf.get("isElevated", False)
+                    merged_enf.setdefault("processKillEnabled", bool(self.settings.enforce_process_kill))
+                    merged_enf.setdefault("nativeBlockPopupEnabled", bool(self.settings.native_block_popup))
+                    merged_enf.setdefault("blockDohEndpoints", bool(self.settings.block_doh_endpoints))
+                    raw_dns_stats["systemEnforcement"] = merged_enf
+                dns_stats_payload = DnsProxyStatsSchema.model_validate(raw_dns_stats)
+            except Exception:
+                dns_stats_payload = None
+
         hb_req = HeartbeatRequest(
             deviceId=str(state["device_id"]),
             status=status_enum,
@@ -563,6 +657,7 @@ class AgentSyncWorker:
             activeCategory=state.get("active_category"),
             activeProcesses=proc_report.running_executables[:20],
             discoveredApps=discovered_payload,
+            dnsStats=dns_stats_payload,
         )
 
         if self._external_client is None:
@@ -710,9 +805,16 @@ class AgentSyncWorker:
     async def run_background_loops(self) -> None:
         self._ensure_loop_events()
 
+        async def _initial_discovery_once() -> None:
+            try:
+                await self.refresh_discovered_apps(force=False)
+            except Exception:
+                logger.debug("Initial background OS app discovery failed", exc_info=True)
+
         async def _heartbeat_loop() -> None:
             while not self._stop_requested.is_set():
                 try:
+                    await self._ensure_dns_enforcement_once()
                     await self.send_heartbeat_once()
                 except Exception:
                     logger.debug("Heartbeat cycle error", exc_info=True)
@@ -805,6 +907,7 @@ class AgentSyncWorker:
                 await self._wait_interruptible(21600.0)
 
         await asyncio.gather(
+            _initial_discovery_once(),
             _heartbeat_loop(),
             _ws_loop(),
             _usage_quota_loop(),

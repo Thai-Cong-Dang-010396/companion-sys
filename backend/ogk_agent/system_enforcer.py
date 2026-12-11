@@ -77,14 +77,16 @@ def sanitize_dns_servers(servers: list[Any] | tuple[Any, ...] | None) -> list[st
 
 def build_windows_apply_dns_script(*, ipv6_proxy_listening: bool = False) -> str:
     """Builds the PowerShell script that backs up IPv4+IPv6 DNS and routes active adapters through local proxy."""
-    # Always configure ::1 alongside 127.0.0.1 so IPv6-enabled Windows networks never bypass
-    # local filtering via router-advertised ISP IPv6 DNS servers.
-    target_servers = "@('127.0.0.1', '::1')" if ipv6_proxy_listening else "@('127.0.0.1', '::1')"
+    ipv6_action = (
+        "Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @('::1') -ErrorAction Stop"
+        if ipv6_proxy_listening
+        else "Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @('::1') -ErrorAction SilentlyContinue"
+    )
     return f"""
-$ErrorActionPreference = 'Stop'
-$adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }})
+$ErrorActionPreference = 'Continue'
+$adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback|Pseudo|Teredo|6to4|ISATAP' }})
 if ($adapters.Count -eq 0) {{
-    $adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback|Pseudo' }})
+    $adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }})
 }}
 $backup = @()
 $updated = @()
@@ -100,8 +102,19 @@ foreach ($ad in $adapters) {{
         ipv4Servers = @($ipv4List)
         ipv6Servers = @($ipv6List)
     }}
-    Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses {target_servers}
-    $updated += [string]$ad.Name
+    $v4Ok = $false
+    try {{
+        Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @('127.0.0.1') -ErrorAction Stop
+        $v4Ok = $true
+    }} catch {{
+        $v4Ok = $false
+    }}
+    try {{
+        {ipv6_action}
+    }} catch {{}}
+    if ($v4Ok) {{
+        $updated += [string]$ad.Name
+    }}
 }}
 ipconfig /flushdns | Out-Null
 @{{ backup = $backup; updated = $updated }} | ConvertTo-Json -Depth 5
@@ -140,12 +153,20 @@ $chromiumPaths = @(
     'HKLM:\SOFTWARE\Policies\Google\Chrome',
     'HKLM:\SOFTWARE\Policies\Microsoft\Edge',
     'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave-Browser',
-    'HKLM:\SOFTWARE\Policies\Chromium'
+    'HKLM:\SOFTWARE\Policies\Chromium',
+    'HKLM:\SOFTWARE\Policies\CocCoc\Browser',
+    'HKLM:\SOFTWARE\Policies\Opera Software',
+    'HKLM:\SOFTWARE\Policies\Vivaldi'
 )
 foreach ($p in $chromiumPaths) {
     if (-not (Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
     Set-ItemProperty -Path $p -Name 'DnsOverHttpsMode' -Value 'off' -Type String
     Set-ItemProperty -Path $p -Name 'BuiltInDnsClientEnabled' -Value 0 -Type DWord
+    Set-ItemProperty -Path $p -Name 'QuicAllowed' -Value 0 -Type DWord
+}
+$dnscachePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'
+if (Test-Path $dnscachePath) {
+    Set-ItemProperty -Path $dnscachePath -Name 'EnableAutoDoh' -Value 0 -Type DWord
 }
 $ff = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS'
 if (-not (Test-Path $ff)) { New-Item -Path $ff -Force | Out-Null }
@@ -161,17 +182,26 @@ $chromiumPaths = @(
     'HKLM:\SOFTWARE\Policies\Google\Chrome',
     'HKLM:\SOFTWARE\Policies\Microsoft\Edge',
     'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave-Browser',
-    'HKLM:\SOFTWARE\Policies\Chromium'
+    'HKLM:\SOFTWARE\Policies\Chromium',
+    'HKLM:\SOFTWARE\Policies\CocCoc\Browser',
+    'HKLM:\SOFTWARE\Policies\Opera Software',
+    'HKLM:\SOFTWARE\Policies\Vivaldi'
 )
 foreach ($p in $chromiumPaths) {
     Remove-ItemProperty -Path $p -Name 'DnsOverHttpsMode'
     Remove-ItemProperty -Path $p -Name 'BuiltInDnsClientEnabled'
+    Remove-ItemProperty -Path $p -Name 'QuicAllowed'
+}
+$dnscachePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'
+if (Test-Path $dnscachePath) {
+    Remove-ItemProperty -Path $dnscachePath -Name 'EnableAutoDoh'
 }
 Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS' -Recurse -Force
 """.strip()
 
 
-def _run_powershell(script: str, timeout: float = 12.0) -> tuple[int, str, str]:
+def _run_powershell(script: str, timeout: float = 15.0) -> tuple[int, str, str]:
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.run(
         [
             "powershell.exe",
@@ -185,8 +215,33 @@ def _run_powershell(script: str, timeout: float = 12.0) -> tuple[int, str, str]:
         capture_output=True,
         text=True,
         timeout=timeout,
+        creationflags=creation_flags,
     )
     return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+
+
+def flush_os_dns_cache() -> bool:
+    """Flushes the local OS DNS resolver cache after web filtering / lock changes."""
+    try:
+        if sys.platform == "win32":
+            proc = subprocess.run(
+                ["ipconfig", "/flushdns"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            return proc.returncode == 0
+        if sys.platform.startswith("linux"):
+            proc = subprocess.run(
+                ["resolvectl", "flush-caches"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            return proc.returncode == 0
+    except Exception:
+        return False
+    return False
 
 
 class SystemDnsAndDohEnforcer:

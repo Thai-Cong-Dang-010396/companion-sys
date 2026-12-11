@@ -474,6 +474,21 @@ class AgentLocalStore:
                 )
             self._conn.commit()
 
+    def clear_credentials(self) -> None:
+        """Clears stale access/refresh tokens while keeping local policy & usage history."""
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE agent_state
+                SET access_token = '',
+                    refresh_token = '',
+                    updated_at = ?
+                WHERE id = 1
+                """,
+                (utc_iso(),),
+            )
+            self._conn.commit()
+
     def record_signature_failure(self, reason: str = "") -> None:
         with self._lock:
             self._conn.execute(

@@ -27,7 +27,6 @@ from ogk_agent.local_store import (
 )
 from ogk_agent.process_monitor import (
     build_agent_ui_projections,
-    discover_installed_and_running_apps,
     get_os_idle_seconds,
 )
 from ogk_agent.sync_worker import AgentSyncWorker, build_dns_policy_from_store
@@ -151,14 +150,6 @@ def create_agent_local_app(
     def get_agent_status() -> AgentStatusResponseSchema:
         grace = evaluate_offline_grace(local_store, cfg)
         policy = local_store.get_policy()
-        if not policy.apps or all(a.source == "seed" for a in policy.apps):
-            try:
-                discovered = discover_installed_and_running_apps()
-                if discovered:
-                    local_store.merge_discovered_apps(discovered)
-                    policy = local_store.get_policy()
-            except Exception:
-                pass
         state = local_store.get_state_row()
         now = utc_now()
         now_local = now.astimezone()
