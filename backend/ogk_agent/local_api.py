@@ -35,6 +35,7 @@ from ogk_shared.domain_catalog import (
     AGE_TIER_WEB_DEFAULTS,
     DOMAIN_CLASSIFICATION_TABLE,
     WEB_CATEGORIES_6,
+    resolve_domain_catalog_entries,
 )
 from ogk_shared.safety_policy import get_default_safety_exceptions
 from ogk_shared.schemas import (
@@ -694,8 +695,13 @@ def create_agent_local_app(
         dependencies=[Depends(require_loopback_and_local_token)],
     )
     def get_agent_domain_catalog() -> dict[str, Any]:
+        policy = local_store.get_policy()
+        overrides = [
+            o.model_dump() for o in (getattr(policy, "domainCatalogOverrides", []) or [])
+        ]
+        entries = resolve_domain_catalog_entries(overrides)
         return {
-            "totalCount": len(DOMAIN_CLASSIFICATION_TABLE),
+            "totalCount": len(entries),
             "categories": [
                 {
                     "id": spec.id,
@@ -705,7 +711,7 @@ def create_agent_local_app(
                 for spec in WEB_CATEGORIES_6
             ],
             "ageDefaults": AGE_TIER_WEB_DEFAULTS,
-            "entries": DOMAIN_CLASSIFICATION_TABLE,
+            "entries": entries,
         }
 
     @app.post(

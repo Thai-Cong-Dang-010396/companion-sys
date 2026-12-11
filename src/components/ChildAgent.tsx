@@ -954,10 +954,7 @@ export function ChildAgent({
                     </div>
                     <p className="text-[13px] text-[#92400E] mt-0.5 leading-relaxed">
                       {connectionError ??
-                        `Không thể liên hệ dịch vụ cục bộ tại ${client.getConfig().agentBaseUrl}.`}{' '}
-                      Kiểm tra lại <span className="font-mono-num">X-OGK-Local-Token</span> hoặc chạy lại script{' '}
-                      <span className="font-mono-num">install_child_agent_windows.ps1</span> (Administrator) và xem log tại{' '}
-                      <span className="font-mono-num">%ProgramData%\OGK-Agent\logs\agent_service.log</span>.
+                        `Không thể liên hệ dịch vụ cục bộ tại ${client.getConfig().agentBaseUrl}.`}
                     </p>
                   </div>
                 </div>

@@ -30,7 +30,10 @@ from ogk_shared.crypto_utils import (
     verify_cert_pin,
     verify_policy_payload,
 )
-from ogk_shared.domain_catalog import LEGACY_WEB_CATEGORY_MAP
+from ogk_shared.domain_catalog import (
+    LEGACY_WEB_CATEGORY_MAP,
+    extract_domain_override_maps,
+)
 from ogk_shared.schemas import (
     AgentReportSyncSchema,
     AgentServiceStatus,
@@ -83,6 +86,12 @@ def build_dns_policy_from_store(
         if quota_locked
         else ""
     )
+    overrides_raw = [
+        o.model_dump() for o in (getattr(policy, "domainCatalogOverrides", []) or [])
+    ]
+    domain_cat_overrides, excluded_domains = extract_domain_override_maps(
+        overrides_raw
+    )
     return DnsPolicyConfig(
         age_tier=policy.ageTier.value,
         safe_search_enabled=bool(policy.safeSearchEnabled),
@@ -91,6 +100,8 @@ def build_dns_policy_from_store(
         device_locked=device_locked,
         device_lock_reason=lock_reason,
         category_policies=cat_policies,
+        domain_category_overrides=domain_cat_overrides,
+        excluded_catalog_domains=excluded_domains,
         block_mode=(
             settings.dns_block_mode
             if settings.dns_block_mode in ("nxdomain", "sinkhole")
@@ -138,12 +149,19 @@ class AgentSyncWorker:
     @staticmethod
     def _dns_policy_signature(policy: PolicyBundleSchema) -> tuple[Any, ...]:
         cats = tuple(sorted((wc.id, wc.policy.value) for wc in (policy.webCategories or [])))
+        overrides = tuple(
+            sorted(
+                (o.domain, o.categoryId, bool(o.deleted))
+                for o in (getattr(policy, "domainCatalogOverrides", []) or [])
+            )
+        )
         return (
             bool(policy.safeSearchEnabled),
             bool(policy.lockedByParent),
             bool(policy.limitPausedToday),
             bool(policy.quotaLocked),
             cats,
+            overrides,
         )
 
     def _schedule_flush_dns_cache(self) -> None:
@@ -471,13 +489,18 @@ class AgentSyncWorker:
                 self._wake_loops()
             elif cmd_type == "unlock":
                 self.store.set_locked_by_parent(False)
+                if payload.get("limitPausedToday") is True:
+                    self.store.set_limit_paused_today(True)
                 self._schedule_flush_dns_cache()
+                self._wake_loops()
             elif cmd_type == "add_minutes_15":
                 if not already_synced_via_pull:
                     self.store.add_bonus_minutes(15)
+                self._wake_loops()
             elif cmd_type == "pause_today":
                 self.store.set_limit_paused_today(True)
                 self._schedule_flush_dns_cache()
+                self._wake_loops()
             elif cmd_type == "wipe_child_data":
                 self.store.wipe_child_data()
             elif cmd_type == "rescan_apps":
@@ -791,6 +814,7 @@ class AgentSyncWorker:
                         await self.pull_policy()
                         if self._cached_discovered_apps:
                             self.store.merge_discovered_apps(self._cached_discovered_apps)
+                        self._wake_loops()
                     except httpx.HTTPError:
                         pass
                 elif frame.get("type") == "apps:rescan":

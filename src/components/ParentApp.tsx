@@ -37,9 +37,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_BENCHMARK_DATASET_CONFIG,
   DOMAIN_CLASSIFICATION_TABLE,
   SAFESEARCH_PROVIDERS,
+  SUGGESTED_BENCHMARK_GROUPS,
   WEB_CATEGORIES_6,
+  normalizeDomain,
+  resolveDomainCatalogEntries,
+  suggestDefaultWebCategory,
 } from '../data/domainCatalog';
 import {
   LOCK_EMERGENCY_NOTICE,
@@ -57,6 +62,7 @@ import {
   RemoteCommandNotice,
   TaskRewardItem,
   WarningLevel,
+  WebCategoryId,
   WebCategoryRule,
   WebPolicy,
   WeeklyUsageDay,
@@ -64,6 +70,8 @@ import {
 import { AppIconTile, RemoteIconTile, RequestIconTile } from './AppIconTile';
 import type {
   AuditLogEntry,
+  BenchmarkDatasetConfig,
+  BenchmarkGroupId,
   CategoryBudgetInput,
   ChildProfileItem,
   CreateChildProfilePayload,
@@ -73,11 +81,14 @@ import type {
   DnsProxyStats,
   DnsTestResult,
   DomainCatalogResponse,
+  DomainCatalogRuleOverride,
   ParentAuthProfile,
   ParentDeviceSummary,
   ParentReportSummary,
   UpdateAgeProfilePayload,
+  UpdateBenchmarkDatasetPayload,
   UpdateDeviceProfilePayload,
+  UpsertDomainCatalogEntryPayload,
   WebSocketStatus,
 } from '../client';
 
@@ -170,6 +181,19 @@ interface ParentAppProps {
   ) => Promise<DnsTestResult>;
   onRunDnsBenchmark?: () => Promise<DnsBenchmarkResult>;
   onGetDomainCatalog?: () => Promise<DomainCatalogResponse>;
+  domainCatalogOverrides?: DomainCatalogRuleOverride[];
+  benchmarkDataset?: BenchmarkDatasetConfig | null;
+  onAddDomainCatalogEntry?: (
+    payload: UpsertDomainCatalogEntryPayload
+  ) => Promise<boolean> | boolean;
+  onUpdateDomainCatalogEntry?: (
+    payload: UpsertDomainCatalogEntryPayload
+  ) => Promise<boolean> | boolean;
+  onDeleteDomainCatalogEntry?: (domain: string) => Promise<boolean> | boolean;
+  onResetDomainCatalog?: () => Promise<boolean> | boolean;
+  onUpdateBenchmarkDataset?: (
+    payload: UpdateBenchmarkDatasetPayload
+  ) => Promise<boolean> | boolean;
   parentSyncState: 'loading' | 'ready' | 'error';
   parentSyncError: string | null;
   onRetrySync: () => void;
@@ -356,6 +380,13 @@ export function ParentApp({
   onTestDns,
   onRunDnsBenchmark,
   onGetDomainCatalog,
+  domainCatalogOverrides,
+  benchmarkDataset,
+  onAddDomainCatalogEntry,
+  onUpdateDomainCatalogEntry,
+  onDeleteDomainCatalogEntry,
+  onResetDomainCatalog,
+  onUpdateBenchmarkDataset,
   parentSyncState,
   parentSyncError,
   onRetrySync,
@@ -421,6 +452,39 @@ export function ParentApp({
   const [catalogData, setCatalogData] = useState<DomainCatalogResponse | null>(
     null
   );
+
+  // Domain classification catalog CRUD states
+  const [newCatalogDomain, setNewCatalogDomain] = useState<string>('');
+  const [newCatalogCategory, setNewCatalogCategory] =
+    useState<WebCategoryId>('uncategorized');
+  const [newCatalogCatManuallyPicked, setNewCatalogCatManuallyPicked] =
+    useState<boolean>(false);
+  const [newCatalogNote, setNewCatalogNote] = useState<string>('');
+  const [catalogFormError, setCatalogFormError] = useState<string | null>(null);
+  const [editingCatalogDomain, setEditingCatalogDomain] = useState<string | null>(
+    null
+  );
+  const [editCatalogDomainValue, setEditCatalogDomainValue] =
+    useState<string>('');
+  const [editCatalogCategory, setEditCatalogCategory] =
+    useState<WebCategoryId>('uncategorized');
+  const [editCatalogNote, setEditCatalogNote] = useState<string>('');
+
+  // Benchmark 6-group & 50/20 dataset editor states
+  const [showBenchmarkEditor, setShowBenchmarkEditor] = useState<boolean>(false);
+  const [benchmarkEditorSection, setBenchmarkEditorSection] = useState<
+    'suggested' | 'block50' | 'edu20'
+  >('suggested');
+  const [benchmarkSelectedGroup, setBenchmarkSelectedGroup] =
+    useState<BenchmarkGroupId>('social');
+  const [newBenchmarkDomain, setNewBenchmarkDomain] = useState<string>('');
+  const [benchmarkEditorError, setBenchmarkEditorError] = useState<string | null>(
+    null
+  );
+  const [editingBenchmarkIdx, setEditingBenchmarkIdx] = useState<number | null>(
+    null
+  );
+  const [editingBenchmarkValue, setEditingBenchmarkValue] = useState<string>('');
 
   // Modal state for Web filtering reason
   const [webReasonTarget, setWebReasonTarget] = useState<{
@@ -818,6 +882,207 @@ export function ParentApp({
         setCatalogData(res);
       } catch {
         // Fallback to static DOMAIN_CLASSIFICATION_TABLE in bundle
+      }
+    }
+  };
+
+  const refreshCatalogFromServer = async () => {
+    if (!onGetDomainCatalog) return;
+    try {
+      const res = await onGetDomainCatalog();
+      setCatalogData(res);
+    } catch {
+      // Snapshot overrides already update client list immediately
+    }
+  };
+
+  const handleAddCatalogSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onAddDomainCatalogEntry) return;
+    const clean = normalizeDomain(newCatalogDomain);
+    if (!clean || !clean.includes('.') || /\s/.test(clean)) {
+      setCatalogFormError('Vui lòng nhập tên miền hợp lệ (VD: example.com).');
+      return;
+    }
+    setCatalogFormError(null);
+    const ok = await onAddDomainCatalogEntry({
+      domain: clean,
+      categoryId: newCatalogCategory,
+      note: newCatalogNote.trim(),
+    });
+    if (ok) {
+      setNewCatalogDomain('');
+      setNewCatalogNote('');
+      setNewCatalogCategory('uncategorized');
+      setNewCatalogCatManuallyPicked(false);
+      await refreshCatalogFromServer();
+    }
+  };
+
+  const handleQuickCategoryChange = async (
+    domain: string,
+    note: string,
+    categoryId: WebCategoryId
+  ) => {
+    if (!onUpdateDomainCatalogEntry) return;
+    setCatalogFormError(null);
+    const ok = await onUpdateDomainCatalogEntry({
+      domain,
+      originalDomain: domain,
+      categoryId,
+      note,
+    });
+    if (ok) {
+      await refreshCatalogFromServer();
+    }
+  };
+
+  const handleSaveCatalogEdit = async (originalDomain: string) => {
+    if (!onUpdateDomainCatalogEntry) return;
+    const clean = normalizeDomain(editCatalogDomainValue);
+    if (!clean || !clean.includes('.') || /\s/.test(clean)) {
+      setCatalogFormError('Tên miền chỉnh sửa không hợp lệ (VD: example.com).');
+      return;
+    }
+    setCatalogFormError(null);
+    const ok = await onUpdateDomainCatalogEntry({
+      domain: clean,
+      originalDomain,
+      categoryId: editCatalogCategory,
+      note: editCatalogNote.trim(),
+    });
+    if (ok) {
+      setEditingCatalogDomain(null);
+      await refreshCatalogFromServer();
+    }
+  };
+
+  const handleDeleteCatalogEntryClick = async (domain: string) => {
+    if (!onDeleteDomainCatalogEntry) return;
+    setCatalogFormError(null);
+    const ok = await onDeleteDomainCatalogEntry(domain);
+    if (ok) {
+      if (editingCatalogDomain === domain) {
+        setEditingCatalogDomain(null);
+      }
+      await refreshCatalogFromServer();
+    }
+  };
+
+  const handleResetCatalogClick = async () => {
+    if (!onResetDomainCatalog) return;
+    setCatalogFormError(null);
+    const ok = await onResetDomainCatalog();
+    if (ok) {
+      setEditingCatalogDomain(null);
+      await refreshCatalogFromServer();
+    }
+  };
+
+  const activeBenchmarkDataset: BenchmarkDatasetConfig =
+    benchmarkDataset ?? DEFAULT_BENCHMARK_DATASET_CONFIG;
+
+  const getCurrentBenchmarkDomainList = (): string[] => {
+    if (benchmarkEditorSection === 'block50') {
+      return activeBenchmarkDataset.block50Domains ?? [];
+    }
+    if (benchmarkEditorSection === 'edu20') {
+      return activeBenchmarkDataset.edu20Domains ?? [];
+    }
+    return activeBenchmarkDataset.suggestedGroups?.[benchmarkSelectedGroup] ?? [];
+  };
+
+  const commitBenchmarkList = async (nextList: string[]): Promise<boolean> => {
+    if (!onUpdateBenchmarkDataset) return false;
+    const payload: UpdateBenchmarkDatasetPayload =
+      benchmarkEditorSection === 'block50'
+        ? { block50Domains: nextList }
+        : benchmarkEditorSection === 'edu20'
+        ? { edu20Domains: nextList }
+        : {
+            suggestedGroups: {
+              [benchmarkSelectedGroup]: nextList,
+            },
+          };
+    const ok = await onUpdateBenchmarkDataset(payload);
+    if (ok && dnsBenchmarkResult && onRunDnsBenchmark) {
+      try {
+        const refreshed = await onRunDnsBenchmark();
+        setDnsBenchmarkResult(refreshed);
+      } catch {
+        // Ignore auto-refresh error
+      }
+    }
+    return Boolean(ok);
+  };
+
+  const handleAddBenchmarkDomain = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = normalizeDomain(newBenchmarkDomain);
+    if (!clean || !clean.includes('.') || /\s/.test(clean)) {
+      setBenchmarkEditorError('Vui lòng nhập tên miền hợp lệ (VD: example.com).');
+      return;
+    }
+    const curr = getCurrentBenchmarkDomainList();
+    if (curr.includes(clean)) {
+      setBenchmarkEditorError('Tên miền này đã có trong danh sách kiểm thử đang chọn.');
+      return;
+    }
+    setBenchmarkEditorError(null);
+    const ok = await commitBenchmarkList([clean, ...curr]);
+    if (ok) {
+      setNewBenchmarkDomain('');
+    }
+  };
+
+  const handleSaveBenchmarkEdit = async (idx: number) => {
+    const clean = normalizeDomain(editingBenchmarkValue);
+    if (!clean || !clean.includes('.') || /\s/.test(clean)) {
+      setBenchmarkEditorError('Tên miền chỉnh sửa không hợp lệ.');
+      return;
+    }
+    const curr = getCurrentBenchmarkDomainList();
+    if (curr.some((item, itemIdx) => itemIdx !== idx && item === clean)) {
+      setBenchmarkEditorError('Tên miền này đã trùng với mục khác trong danh sách.');
+      return;
+    }
+    setBenchmarkEditorError(null);
+    const next = curr.map((item, itemIdx) => (itemIdx === idx ? clean : item));
+    const ok = await commitBenchmarkList(next);
+    if (ok) {
+      setEditingBenchmarkIdx(null);
+    }
+  };
+
+  const handleDeleteBenchmarkDomain = async (idx: number) => {
+    const curr = getCurrentBenchmarkDomainList();
+    if (
+      (benchmarkEditorSection === 'block50' ||
+        benchmarkEditorSection === 'edu20') &&
+      curr.length <= 1
+    ) {
+      setBenchmarkEditorError('Danh sách kiểm chuẩn cần giữ lại ít nhất 1 tên miền.');
+      return;
+    }
+    setBenchmarkEditorError(null);
+    const next = curr.filter((_, itemIdx) => itemIdx !== idx);
+    const ok = await commitBenchmarkList(next);
+    if (ok) {
+      setEditingBenchmarkIdx(null);
+    }
+  };
+
+  const handleResetBenchmarkDatasetClick = async () => {
+    if (!onUpdateBenchmarkDataset) return;
+    setBenchmarkEditorError(null);
+    setEditingBenchmarkIdx(null);
+    const ok = await onUpdateBenchmarkDataset({ resetToDefault: true });
+    if (ok && dnsBenchmarkResult && onRunDnsBenchmark) {
+      try {
+        const refreshed = await onRunDnsBenchmark();
+        setDnsBenchmarkResult(refreshed);
+      } catch {
+        // Ignore auto-refresh error
       }
     }
   };
@@ -2923,29 +3188,274 @@ export function ParentApp({
                 )}
               </div>
 
-              {/* 6-Group Suggested Dataset (60) + 50/20 Benchmark */}
-              <div className="rounded-xl border border-[#DCE8EB] bg-[#F8FAFC] p-4 space-y-3 min-w-0">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-display font-bold text-[14px] text-[#102A43]">
-                      Bộ dữ liệu kiểm thử lọc web 6 nhóm (60 mục gợi ý) &amp; Kiểm chuẩn 50/20
+              {/* 6-Group Suggested Dataset + 50/20 Benchmark */}
+              {(() => {
+                const totalSuggestedCount = SUGGESTED_BENCHMARK_GROUPS.reduce(
+                  (acc, g) =>
+                    acc +
+                    (activeBenchmarkDataset.suggestedGroups?.[g.id]?.length ??
+                      g.domains.length),
+                  0
+                );
+                const block50Count =
+                  activeBenchmarkDataset.block50Domains?.length ?? 50;
+                const edu20Count =
+                  activeBenchmarkDataset.edu20Domains?.length ?? 20;
+                const activeGroupMeta =
+                  SUGGESTED_BENCHMARK_GROUPS.find(
+                    (g) => g.id === benchmarkSelectedGroup
+                  ) ?? SUGGESTED_BENCHMARK_GROUPS[0];
+                const currentDatasetDomains = getCurrentBenchmarkDomainList();
+
+                return (
+                  <div className="rounded-xl border border-[#DCE8EB] bg-[#F8FAFC] p-4 space-y-3 min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-display font-bold text-[14px] text-[#102A43]">
+                          Bộ dữ liệu kiểm thử lọc web 6 nhóm ({totalSuggestedCount} mục gợi ý) &amp; Kiểm chuẩn {block50Count}/{edu20Count}
+                        </div>
+                        <p className="text-[12px] text-[#64748B]">
+                          Cho phép thêm/sửa/xóa tên miền vào 6 nhóm gợi ý hoặc bộ kiểm chuẩn trước khi chạy kiểm tra.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {onUpdateBenchmarkDataset && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowBenchmarkEditor((v) => !v);
+                              setBenchmarkEditorError(null);
+                              setEditingBenchmarkIdx(null);
+                            }}
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-[#CBD5E1] bg-white hover:bg-[#F0FDFA] text-[#102A43] text-[12.5px] font-semibold cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5 text-[#0F766E]" />
+                            <span>
+                              {showBenchmarkEditor
+                                ? 'Đóng chỉnh sửa'
+                                : 'Thêm / sửa tên miền'}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={dnsBenchmarkBusy || !onRunDnsBenchmark}
+                          onClick={handleRunBenchmarkClick}
+                          className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#102A43] hover:bg-[#1E3A8A] text-white text-[13px] font-semibold cursor-pointer disabled:opacity-60"
+                        >
+                          {dnsBenchmarkBusy && (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          )}
+                          <span>Chạy bộ kiểm thử 6 nhóm</span>
+                        </button>
+                      </div>
                     </div>
-                    <p className="text-[12px] text-[#64748B]">
-                      20 Giáo dục · 10 Giải trí thiếu nhi · 8 Mạng xã hội · 7 Trò chơi · 5 Điểm cuối DoH · 10 Miền mô phỏng trung tính (tuyệt đối không dùng nội dung người lớn thật).
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={dnsBenchmarkBusy || !onRunDnsBenchmark}
-                    onClick={handleRunBenchmarkClick}
-                    className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#102A43] hover:bg-[#1E3A8A] text-white text-[13px] font-semibold cursor-pointer disabled:opacity-60 shrink-0 self-start sm:self-center"
-                  >
-                    {dnsBenchmarkBusy && (
-                      <Loader2 className="w-4 h-4 animate-spin" />
+
+                    {showBenchmarkEditor && onUpdateBenchmarkDataset && (
+                      <div className="rounded-xl border border-[#CBD5E1] bg-white p-3.5 space-y-3 min-w-0">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBenchmarkEditorSection('suggested');
+                                setEditingBenchmarkIdx(null);
+                                setBenchmarkEditorError(null);
+                              }}
+                              className={`px-3 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer ${
+                                benchmarkEditorSection === 'suggested'
+                                  ? 'bg-[#0F766E] text-white'
+                                  : 'bg-[#F1F5F9] text-[#475569]'
+                              }`}
+                            >
+                              6 nhóm gợi ý ({totalSuggestedCount})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBenchmarkEditorSection('block50');
+                                setEditingBenchmarkIdx(null);
+                                setBenchmarkEditorError(null);
+                              }}
+                              className={`px-3 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer ${
+                                benchmarkEditorSection === 'block50'
+                                  ? 'bg-[#0F766E] text-white'
+                                  : 'bg-[#F1F5F9] text-[#475569]'
+                              }`}
+                            >
+                              Kiểm chuẩn chặn ({block50Count})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBenchmarkEditorSection('edu20');
+                                setEditingBenchmarkIdx(null);
+                                setBenchmarkEditorError(null);
+                              }}
+                              className={`px-3 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer ${
+                                benchmarkEditorSection === 'edu20'
+                                  ? 'bg-[#0F766E] text-white'
+                                  : 'bg-[#F1F5F9] text-[#475569]'
+                              }`}
+                            >
+                              Miền giáo dục ({edu20Count})
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={pendingActionKey === 'benchmark-dataset'}
+                            onClick={handleResetBenchmarkDatasetClick}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] hover:bg-[#F8FAFC] text-[11.5px] font-semibold text-[#475569] cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Khôi phục mặc định (60 / 50 / 20)</span>
+                          </button>
+                        </div>
+
+                        {benchmarkEditorSection === 'suggested' && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap gap-1.5">
+                              {SUGGESTED_BENCHMARK_GROUPS.map((grp) => {
+                                const cnt =
+                                  activeBenchmarkDataset.suggestedGroups?.[
+                                    grp.id
+                                  ]?.length ?? grp.domains.length;
+                                return (
+                                  <button
+                                    key={`bench-grp-${grp.id}`}
+                                    type="button"
+                                    onClick={() => {
+                                      setBenchmarkSelectedGroup(grp.id);
+                                      setEditingBenchmarkIdx(null);
+                                      setBenchmarkEditorError(null);
+                                    }}
+                                    className={`px-2.5 py-1 rounded-lg text-[11.5px] font-semibold cursor-pointer ${
+                                      benchmarkSelectedGroup === grp.id
+                                        ? 'bg-[#102A43] text-white'
+                                        : 'bg-[#F1F5F9] text-[#334155]'
+                                    }`}
+                                  >
+                                    {grp.name} ({cnt})
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="text-[11.5px] text-[#64748B]">
+                              Nguyên tắc nhóm <strong className="text-[#102A43]">{activeGroupMeta.name}</strong>: {activeGroupMeta.principle}
+                            </div>
+                          </div>
+                        )}
+
+                        <form
+                          onSubmit={handleAddBenchmarkDomain}
+                          className="flex flex-col sm:flex-row gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={newBenchmarkDomain}
+                            onChange={(e) => setNewBenchmarkDomain(e.target.value)}
+                            placeholder="Thêm tên miền kiểm thử (VD: new-app.example.com)..."
+                            className="flex-1 min-w-0 rounded-xl border border-[#CBD5E1] px-3 py-1.5 text-[12.5px] font-mono-num text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={
+                              pendingActionKey === 'benchmark-dataset' ||
+                              !newBenchmarkDomain.trim()
+                            }
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[12.5px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Thêm vào danh sách</span>
+                          </button>
+                        </form>
+
+                        {benchmarkEditorError && (
+                          <div className="text-[12px] font-medium text-[#BE123C]">
+                            {benchmarkEditorError}
+                          </div>
+                        )}
+
+                        <div className="max-h-56 overflow-y-auto rounded-xl border border-[#E2E8F0] divide-y divide-[#F1F5F9]">
+                          {currentDatasetDomains.length === 0 ? (
+                            <div className="px-3.5 py-4 text-center text-[12px] text-[#64748B]">
+                              Chưa có tên miền nào trong mục này.
+                            </div>
+                          ) : (
+                            currentDatasetDomains.map((dom, idx) => (
+                              <div
+                                key={`${benchmarkEditorSection}-${benchmarkSelectedGroup}-${idx}-${dom}`}
+                                className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[12px]"
+                              >
+                                {editingBenchmarkIdx === idx ? (
+                                  <div className="flex flex-1 items-center gap-2 min-w-0">
+                                    <input
+                                      type="text"
+                                      value={editingBenchmarkValue}
+                                      onChange={(e) =>
+                                        setEditingBenchmarkValue(e.target.value)
+                                      }
+                                      className="flex-1 min-w-0 rounded-lg border border-[#0F766E] px-2.5 py-1 text-[12px] font-mono-num text-[#102A43]"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        pendingActionKey === 'benchmark-dataset'
+                                      }
+                                      onClick={() => handleSaveBenchmarkEdit(idx)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0F766E] text-white text-[11.5px] font-semibold cursor-pointer"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      <span>Lưu</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingBenchmarkIdx(null)}
+                                      className="px-2 py-1 rounded-lg bg-[#F1F5F9] text-[#475569] text-[11.5px] font-semibold cursor-pointer"
+                                    >
+                                      Hủy
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <span className="font-mono-num font-medium text-[#102A43] break-all">
+                                      {idx + 1}. {dom}
+                                    </span>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingBenchmarkIdx(idx);
+                                          setEditingBenchmarkValue(dom);
+                                          setBenchmarkEditorError(null);
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#E2E8F0] hover:bg-[#F8FAFC] text-[11px] font-semibold text-[#334155] cursor-pointer"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                        <span>Sửa</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          pendingActionKey === 'benchmark-dataset'
+                                        }
+                                        onClick={() =>
+                                          handleDeleteBenchmarkDomain(idx)
+                                        }
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#FECDD3] hover:bg-[#FFF1F2] text-[11px] font-semibold text-[#BE123C] cursor-pointer disabled:opacity-50"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                        <span>Xóa</span>
+                                      </button>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
                     )}
-                    <span>Chạy bộ kiểm thử 6 nhóm</span>
-                  </button>
-                </div>
 
                 {dnsBenchmarkResult && (
                   <div className="space-y-3">
@@ -3118,12 +3628,15 @@ export function ParentApp({
                   </div>
                 )}
               </div>
+                );
+              })()}
             </div>
 
-            {/* Card: 6-Category Domain Classification Catalog (>= 200 safe entries) */}
+            {/* Card: 6-Category Domain Classification Catalog */}
             {(() => {
-              const allEntries =
-                catalogData?.entries ?? DOMAIN_CLASSIFICATION_TABLE;
+              const allEntries = domainCatalogOverrides
+                ? resolveDomainCatalogEntries(domainCatalogOverrides)
+                : catalogData?.entries ?? DOMAIN_CLASSIFICATION_TABLE;
               const q = catalogSearch.trim().toLowerCase();
               const filteredEntries = allEntries.filter((row) => {
                 if (
@@ -3139,31 +3652,122 @@ export function ParentApp({
                   row.note.toLowerCase().includes(q)
                 );
               });
+              const overrideCount = domainCatalogOverrides?.length ?? 0;
 
               return (
-                <div className="bg-white rounded-2xl border border-[#DFEAEE] p-5 shadow-[0_2px_10px_rgba(16,42,67,0.03)] space-y-3">
+                <div className="bg-white rounded-2xl border border-[#DFEAEE] p-5 shadow-[0_2px_10px_rgba(16,42,67,0.03)] space-y-3 min-w-0">
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
+                    <div className="min-w-0">
                       <h3 className="font-display font-bold text-[15px] text-[#102A43]">
                         Bảng phân loại tên miền 6 nhóm ({allEntries.length} mục an toàn)
                       </h3>
                       <p className="text-[12px] text-[#64748B]">
-                        Đáp ứng hạ tầng ≥ 200 mục chuẩn hóa theo 6 nhóm cho lứa tuổi 6–11 (không chứa nội dung người lớn).
+                        Phân loại mặc định 6 nhóm &amp; cho phép thêm/sửa/xóa tên miền. Khi bật Chặn/Giới hạn ở 6 nhóm phía trên sẽ tự động áp dụng lên các tên miền thuộc nhóm đó.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleToggleCatalogClick}
-                      className="px-3.5 py-2 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#F0FDFA] text-[12.5px] font-semibold text-[#102A43] cursor-pointer"
-                    >
-                      {showDomainCatalog
-                        ? 'Thu gọn bảng phân loại'
-                        : `Xem bảng phân loại (${allEntries.length} mục)`}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {overrideCount > 0 && onResetDomainCatalog && (
+                        <button
+                          type="button"
+                          disabled={pendingActionKey === 'catalog-reset'}
+                          onClick={handleResetCatalogClick}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#CBD5E1] bg-white hover:bg-[#FFF1F2] text-[12px] font-semibold text-[#475569] cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Khôi phục mặc định</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleToggleCatalogClick}
+                        className="px-3.5 py-2 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#F0FDFA] text-[12.5px] font-semibold text-[#102A43] cursor-pointer"
+                      >
+                        {showDomainCatalog
+                          ? 'Thu gọn bảng phân loại'
+                          : `Xem & chỉnh sửa (${allEntries.length} mục)`}
+                      </button>
+                    </div>
                   </div>
 
                   {showDomainCatalog && (
                     <div className="space-y-3 pt-1">
+                      {onAddDomainCatalogEntry && (
+                        <form
+                          onSubmit={handleAddCatalogSubmit}
+                          className="rounded-xl border border-[#DCE8EB] bg-[#F8FAFC] p-3.5 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[12.5px] font-bold text-[#102A43]">
+                              Thêm tên miền mới vào 1 trong 6 nhóm
+                            </span>
+                            <span className="text-[11.5px] text-[#64748B]">
+                              Mặc định phân loại tự động theo đuôi tên miền (VD: <code className="font-mono-num">.edu.vn</code> → Giáo dục, còn lại → Chưa phân loại)
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 md:grid-cols-[1.2fr_190px_1fr_auto] gap-2">
+                            <input
+                              type="text"
+                              value={newCatalogDomain}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setNewCatalogDomain(val);
+                                if (!newCatalogCatManuallyPicked) {
+                                  setNewCatalogCategory(
+                                    suggestDefaultWebCategory(val)
+                                  );
+                                }
+                              }}
+                              placeholder="Tên miền (VD: hoclieu.vn, roblox-vn.com)..."
+                              className="min-w-0 rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] font-mono-num text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                            />
+                            <select
+                              value={newCatalogCategory}
+                              onChange={(e) => {
+                                setNewCatalogCatManuallyPicked(true);
+                                setNewCatalogCategory(
+                                  e.target.value as WebCategoryId
+                                );
+                              }}
+                              aria-label="Chọn 1 trong 6 nhóm phân loại"
+                              className="rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
+                            >
+                              {WEB_CATEGORIES_6.map((spec) => (
+                                <option key={`add-cat-${spec.id}`} value={spec.id}>
+                                  {spec.name}
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              type="text"
+                              value={newCatalogNote}
+                              onChange={(e) => setNewCatalogNote(e.target.value)}
+                              placeholder="Mô tả ngắn (không bắt buộc)..."
+                              className="min-w-0 rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                            />
+                            <button
+                              type="submit"
+                              disabled={
+                                pendingActionKey === 'catalog-add' ||
+                                !newCatalogDomain.trim()
+                              }
+                              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[12.5px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                            >
+                              {pendingActionKey === 'catalog-add' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Plus className="w-3.5 h-3.5" />
+                              )}
+                              <span>Thêm tên miền</span>
+                            </button>
+                          </div>
+                          {catalogFormError && (
+                            <div className="text-[12px] font-medium text-[#BE123C]">
+                              {catalogFormError}
+                            </div>
+                          )}
+                        </form>
+                      )}
+
                       <div className="flex flex-col sm:flex-row gap-2">
                         <input
                           type="text"
@@ -3201,25 +3805,166 @@ export function ParentApp({
                         </div>
                       </div>
 
-                      <div className="max-h-72 overflow-y-auto rounded-xl border border-[#E2E8F0] divide-y divide-[#F1F5F9]">
-                        {filteredEntries.map((row) => (
-                          <div
-                            key={row.domain}
-                            className="px-3.5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[12.5px]"
-                          >
-                            <div className="min-w-0">
-                              <span className="font-mono-num font-semibold text-[#102A43]">
-                                {row.domain}
-                              </span>
-                              <span className="text-[#64748B] ml-2">
-                                {row.note}
-                              </span>
+                      <div className="max-h-80 overflow-y-auto rounded-xl border border-[#E2E8F0] divide-y divide-[#F1F5F9]">
+                        {filteredEntries.map((row) => {
+                          const isEditingRow =
+                            editingCatalogDomain === row.domain;
+                          return (
+                            <div
+                              key={row.domain}
+                              className="px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-[12.5px]"
+                            >
+                              {isEditingRow ? (
+                                <div className="flex-1 grid grid-cols-1 sm:grid-cols-[1fr_170px_1fr_auto] gap-2 items-center">
+                                  <input
+                                    type="text"
+                                    value={editCatalogDomainValue}
+                                    onChange={(e) =>
+                                      setEditCatalogDomainValue(e.target.value)
+                                    }
+                                    className="rounded-lg border border-[#0F766E] px-2.5 py-1 text-[12px] font-mono-num text-[#102A43]"
+                                  />
+                                  <select
+                                    value={editCatalogCategory}
+                                    onChange={(e) =>
+                                      setEditCatalogCategory(
+                                        e.target.value as WebCategoryId
+                                      )
+                                    }
+                                    className="rounded-lg border border-[#CBD5E1] bg-white px-2 py-1 text-[12px] font-semibold text-[#102A43]"
+                                  >
+                                    {WEB_CATEGORIES_6.map((spec) => (
+                                      <option
+                                        key={`edit-cat-${spec.id}`}
+                                        value={spec.id}
+                                      >
+                                        {spec.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <input
+                                    type="text"
+                                    value={editCatalogNote}
+                                    onChange={(e) =>
+                                      setEditCatalogNote(e.target.value)
+                                    }
+                                    placeholder="Mô tả..."
+                                    className="rounded-lg border border-[#CBD5E1] px-2.5 py-1 text-[12px] text-[#102A43]"
+                                  />
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleSaveCatalogEdit(row.domain)
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0F766E] text-white text-[11.5px] font-semibold cursor-pointer"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      <span>Lưu</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditingCatalogDomain(null)
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-[#F1F5F9] text-[#475569] text-[11.5px] font-semibold cursor-pointer"
+                                    >
+                                      Hủy
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-mono-num font-semibold text-[#102A43] break-all">
+                                        {row.domain}
+                                      </span>
+                                      {row.source === 'custom' && (
+                                        <span className="px-1.5 py-0.5 rounded bg-[#CCFBF1] text-[#0F766E] text-[10.5px] font-bold">
+                                          Tùy chỉnh
+                                        </span>
+                                      )}
+                                      {row.source === 'edited' && (
+                                        <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#B45309] text-[10.5px] font-bold">
+                                          Đã sửa
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[#64748B] text-[12px] break-words">
+                                      {row.note}
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                    {onUpdateDomainCatalogEntry ? (
+                                      <select
+                                        value={row.categoryId}
+                                        onChange={(e) =>
+                                          handleQuickCategoryChange(
+                                            row.domain,
+                                            row.note,
+                                            e.target.value as WebCategoryId
+                                          )
+                                        }
+                                        aria-label={`Phân loại cho ${row.domain}`}
+                                        className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] hover:border-[#0F766E] px-2 py-1 text-[11.5px] font-semibold text-[#334155] cursor-pointer"
+                                      >
+                                        {WEB_CATEGORIES_6.map((spec) => (
+                                          <option
+                                            key={`row-cat-${row.domain}-${spec.id}`}
+                                            value={spec.id}
+                                          >
+                                            {spec.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] text-[#334155] text-[11px] font-semibold">
+                                        {row.categoryName}
+                                      </span>
+                                    )}
+                                    {onUpdateDomainCatalogEntry && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingCatalogDomain(row.domain);
+                                          setEditCatalogDomainValue(row.domain);
+                                          setEditCatalogCategory(
+                                            row.categoryId
+                                          );
+                                          setEditCatalogNote(row.note);
+                                          setCatalogFormError(null);
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#E2E8F0] hover:bg-[#F8FAFC] text-[11px] font-semibold text-[#334155] cursor-pointer"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                        <span>Sửa</span>
+                                      </button>
+                                    )}
+                                    {onDeleteDomainCatalogEntry && (
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          pendingActionKey ===
+                                          `catalog-del-${row.domain}`
+                                        }
+                                        onClick={() =>
+                                          handleDeleteCatalogEntryClick(
+                                            row.domain
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#FECDD3] hover:bg-[#FFF1F2] text-[11px] font-semibold text-[#BE123C] cursor-pointer disabled:opacity-50"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                        <span>Xóa</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </>
+                              )}
                             </div>
-                            <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] text-[#334155] text-[11px] font-semibold shrink-0 self-start sm:self-center">
-                              {row.categoryName}
-                            </span>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}

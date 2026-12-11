@@ -14,6 +14,7 @@ import type {
   AgentEnrollResponse,
   AgentStatusResponse,
   AuditLogEntry,
+  BenchmarkDatasetConfig,
   BlockedProcessPopup,
   CategoryBudgetInput,
   ChildProfileItem,
@@ -34,8 +35,10 @@ import type {
   SubmitRequestPayload,
   TotpSetupBundle,
   UpdateAgeProfilePayload,
+  UpdateBenchmarkDatasetPayload,
   UpdateChildProfilePayload,
   UpdateDeviceProfilePayload,
+  UpsertDomainCatalogEntryPayload,
   WipeChildDataResponse,
 } from './types';
 
@@ -764,10 +767,134 @@ export class ParentHttpClient {
     if (this.opts.isMockMode()) {
       return this.opts.mockAdapter.getDomainCatalog();
     }
+    const rawId = this.opts.getDeviceId().trim();
+    if (rawId) {
+      return this.request<DomainCatalogResponse>(
+        `/api/v1/devices/${encodeURIComponent(rawId)}/domain-catalog`,
+        { method: 'GET', signal }
+      );
+    }
     return this.request<DomainCatalogResponse>('/api/v1/domain-catalog', {
       method: 'GET',
       signal,
     });
+  }
+
+  public async addDomainCatalogEntry(
+    payload: UpsertDomainCatalogEntryPayload,
+    signal?: AbortSignal
+  ): Promise<OgkStateSnapshot> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.addDomainCatalogEntry(payload);
+    }
+    const deviceId = this.requireDeviceId(
+      '/api/v1/devices/{deviceId}/domain-catalog/entries'
+    );
+    return this.request<OgkStateSnapshot>(
+      `/api/v1/devices/${deviceId}/domain-catalog/entries`,
+      {
+        method: 'POST',
+        body: payload,
+        signal,
+      }
+    );
+  }
+
+  public async updateDomainCatalogEntry(
+    payload: UpsertDomainCatalogEntryPayload,
+    signal?: AbortSignal
+  ): Promise<OgkStateSnapshot> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.updateDomainCatalogEntry(payload);
+    }
+    const deviceId = this.requireDeviceId(
+      '/api/v1/devices/{deviceId}/domain-catalog/entries'
+    );
+    return this.request<OgkStateSnapshot>(
+      `/api/v1/devices/${deviceId}/domain-catalog/entries`,
+      {
+        method: 'PATCH',
+        body: payload,
+        signal,
+      }
+    );
+  }
+
+  public async deleteDomainCatalogEntry(
+    domain: string,
+    signal?: AbortSignal
+  ): Promise<OgkStateSnapshot> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.deleteDomainCatalogEntry(domain);
+    }
+    const deviceId = this.requireDeviceId(
+      '/api/v1/devices/{deviceId}/domain-catalog/entries'
+    );
+    return this.request<OgkStateSnapshot>(
+      `/api/v1/devices/${deviceId}/domain-catalog/entries?domain=${encodeURIComponent(
+        domain
+      )}`,
+      {
+        method: 'DELETE',
+        signal,
+      }
+    );
+  }
+
+  public async resetDomainCatalog(
+    signal?: AbortSignal
+  ): Promise<OgkStateSnapshot> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.resetDomainCatalog();
+    }
+    const deviceId = this.requireDeviceId(
+      '/api/v1/devices/{deviceId}/domain-catalog/reset'
+    );
+    return this.request<OgkStateSnapshot>(
+      `/api/v1/devices/${deviceId}/domain-catalog/reset`,
+      {
+        method: 'POST',
+        signal,
+      }
+    );
+  }
+
+  public async getBenchmarkDataset(
+    signal?: AbortSignal
+  ): Promise<BenchmarkDatasetConfig> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.getBenchmarkDataset();
+    }
+    const deviceId = this.requireDeviceId(
+      '/api/v1/devices/{deviceId}/dns/benchmark-dataset'
+    );
+    return this.request<BenchmarkDatasetConfig>(
+      `/api/v1/devices/${deviceId}/dns/benchmark-dataset`,
+      {
+        method: 'GET',
+        signal,
+      }
+    );
+  }
+
+  public async updateBenchmarkDataset(
+    payload: UpdateBenchmarkDatasetPayload,
+    signal?: AbortSignal
+  ): Promise<OgkStateSnapshot> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.updateBenchmarkDataset(payload);
+    }
+    const deviceId = this.requireDeviceId(
+      '/api/v1/devices/{deviceId}/dns/benchmark-dataset'
+    );
+    return this.request<OgkStateSnapshot>(
+      `/api/v1/devices/${deviceId}/dns/benchmark-dataset`,
+      {
+        method: 'PUT',
+        body: payload,
+        signal,
+      }
+    );
   }
 
   public async toggleSafeSearch(

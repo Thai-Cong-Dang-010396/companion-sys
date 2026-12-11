@@ -278,6 +278,8 @@ class DnsPolicyConfig:
     category_policies: dict[str, str] = field(default_factory=dict)
     custom_blocked_domains: set[str] = field(default_factory=set)
     custom_allowed_domains: set[str] = field(default_factory=set)
+    domain_category_overrides: dict[str, str] = field(default_factory=dict)
+    excluded_catalog_domains: set[str] = field(default_factory=set)
     block_mode: str = "nxdomain"  # "nxdomain" | "sinkhole"
     sinkhole_ip: str = "0.0.0.0"
 
@@ -409,6 +411,8 @@ class LocalDnsProxyServer:
             custom_blocked_domains=cfg.custom_blocked_domains,
             custom_allowed_domains=cfg.custom_allowed_domains,
             age_tier=cfg.age_tier,
+            domain_category_overrides=cfg.domain_category_overrides,
+            excluded_catalog_domains=cfg.excluded_catalog_domains,
         )
 
         # Strict device lockdown: block ALL domains except localhost and protected safety/edu exceptions
@@ -502,17 +506,31 @@ class LocalDnsProxyServer:
             "reason": classification["reason"],
         }
 
-    def run_benchmark(self) -> dict[str, Any]:
+    def run_benchmark(self, custom_dataset: dict[str, Any] | None = None) -> dict[str, Any]:
         """
         Run BOTH:
-        - Suggested 6-group 60-domain dataset matching specification (20 Edu, 10 Kids Entertainment,
-          8 Social, 7 Games, 5 DoH endpoints, 10 Neutral Simulated Block)
-        - Compatibility 50-block + 20-edu + SafeSearch verification
+        - Suggested 6-group dataset (default 60 domains across 6 groups, customizable by parent)
+        - Compatibility 50-block + 20-edu + SafeSearch verification (customizable by parent)
         """
         cfg = self._policy_provider()
+        ds = custom_dataset or {}
+        raw_block50 = ds.get("block50Domains")
+        block50_domains = (
+            [normalize_domain(str(d)) for d in raw_block50 if normalize_domain(str(d))]
+            if isinstance(raw_block50, list) and len(raw_block50) > 0
+            else list(TEST_50_BLOCK_DOMAINS)
+        )
+        raw_edu20 = ds.get("edu20Domains")
+        edu20_domains = (
+            [normalize_domain(str(d)) for d in raw_edu20 if normalize_domain(str(d))]
+            if isinstance(raw_edu20, list) and len(raw_edu20) > 0
+            else list(TEST_20_EDU_DOMAINS)
+        )
+        raw_groups = ds.get("suggestedGroups") if isinstance(ds.get("suggestedGroups"), dict) else {}
+
         block_results: list[dict[str, Any]] = []
         blocked_hits = 0
-        for d in TEST_50_BLOCK_DOMAINS:
+        for d in block50_domains:
             ev = self.evaluate_domain(d, DNS_TYPE_A)
             is_blocked = ev["action"] == "block"
             if is_blocked:
@@ -530,7 +548,7 @@ class LocalDnsProxyServer:
 
         edu_results: list[dict[str, Any]] = []
         false_positives = 0
-        for d in TEST_20_EDU_DOMAINS:
+        for d in edu20_domains:
             ev = self.evaluate_domain(d, DNS_TYPE_A)
             is_blocked = ev["action"] == "block"
             if is_blocked:
@@ -554,11 +572,17 @@ class LocalDnsProxyServer:
             )
         ]
 
-        # 6-group Suggested Dataset (20 + 10 + 8 + 7 + 5 + 10 = 60 entries)
+        # 6-group Suggested Dataset (default 20 + 10 + 8 + 7 + 5 + 10 = 60 entries)
         suggested_groups: list[dict[str, Any]] = []
         suggested_total = 0
         for grp in SUGGESTED_BENCHMARK_GROUPS:
-            domains = list(grp["domains"])
+            gid = grp["id"]
+            custom_grp_domains = raw_groups.get(gid)
+            domains = (
+                [normalize_domain(str(d)) for d in custom_grp_domains if normalize_domain(str(d))]
+                if isinstance(custom_grp_domains, list)
+                else list(grp["domains"])
+            )
             suggested_total += len(domains)
             items = []
             grp_blocked = 0
@@ -581,7 +605,6 @@ class LocalDnsProxyServer:
                     }
                 )
 
-            gid = grp["id"]
             if gid == "education":
                 passed = grp_blocked == 0
                 summary = f"0 dương tính giả ({grp_allowed}/{len(domains)} mở)"
@@ -628,8 +651,8 @@ class LocalDnsProxyServer:
                 }
             )
 
-        total_block = len(TEST_50_BLOCK_DOMAINS)
-        total_edu = len(TEST_20_EDU_DOMAINS)
+        total_block = len(block50_domains)
+        total_edu = len(edu20_domains)
         block_rate = round((blocked_hits / total_block) * 100.0, 2) if total_block else 0.0
         return {
             "totalBlockTestDomains": total_block,

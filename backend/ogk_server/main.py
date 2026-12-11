@@ -70,6 +70,7 @@ from ogk_server.services import (
     build_state_snapshot,
     build_weekly_usage_and_reports,
     compute_effective_agent_online,
+    default_benchmark_dataset_config,
     ensure_device_child_profile,
     get_device_or_404,
     get_owned_child_or_404,
@@ -77,13 +78,17 @@ from ogk_server.services import (
     ingest_telemetry_batch,
     is_device_paired,
     is_device_revoked,
+    load_benchmark_dataset_config,
     load_custom_age_profiles,
+    load_domain_catalog_overrides,
     purge_expired_server_records,
     record_audit_log,
     reevaluate_device_quota_lock,
     resolve_device_age_profiles,
     resolve_device_hmac_key,
     resolve_effective_limits,
+    save_benchmark_dataset_config,
+    save_domain_catalog_overrides,
     serialize_apps,
     serialize_audit_logs,
     serialize_web_categories,
@@ -101,10 +106,15 @@ from ogk_agent.dns_proxy import (
 from ogk_shared.binary_hash import normalize_sha256_list
 from ogk_shared.domain_catalog import (
     AGE_TIER_WEB_DEFAULTS,
+    DOMAIN_CATEGORY_LOOKUP,
     DOMAIN_CLASSIFICATION_TABLE,
     LEGACY_WEB_CATEGORY_MAP,
     WEB_CATEGORIES_6,
+    WEB_CATEGORY_BY_ID,
+    extract_domain_override_maps,
     get_default_web_categories_for_age,
+    normalize_domain,
+    resolve_domain_catalog_entries,
 )
 from ogk_shared.safety_policy import (
     is_protected_app_rule,
@@ -118,6 +128,7 @@ from ogk_shared.schemas import (
     AuditLogEntrySchema,
     BatchSyncRequest,
     BatchSyncResponse,
+    BenchmarkDatasetConfigSchema,
     ChildProfileSchema,
     ChildRequestSchema,
     CommandAckBody,
@@ -125,6 +136,7 @@ from ogk_shared.schemas import (
     CreateChildProfileBody,
     CreateTaskRewardBody,
     DnsTestRequest,
+    DomainCatalogRuleOverrideSchema,
     EnrollmentCodeCreateRequest,
     EnrollmentCodeCreateResponse,
     EnrollmentCodeStatusResponse,
@@ -156,11 +168,13 @@ from ogk_shared.schemas import (
     TotpDisableBody,
     TotpSetupResponse,
     UpdateAgeProfileBody,
+    UpdateBenchmarkDatasetBody,
     UpdateCategoryBudgetsBody,
     UpdateChildProfileBody,
     UpdateDeviceProfileBody,
     UpdateScheduleMatrixBody,
     UpdateWebPolicyRequest,
+    UpsertDomainCatalogEntryBody,
     WebCategoryRuleSchema,
     WebPolicy,
     WipeChildDataResponse,
@@ -1755,9 +1769,346 @@ def create_server_app(
         )
         return cats_payload
 
+    @app.get("/api/v1/devices/{device_id}/domain-catalog")
+    def get_device_domain_catalog(
+        device_id: str,
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        device = get_owned_device_or_404(db, device_id, parent)
+        overrides = [o.model_dump() for o in load_domain_catalog_overrides(device)]
+        entries = resolve_domain_catalog_entries(overrides)
+        return {
+            "totalCount": len(entries),
+            "overrideCount": len(overrides),
+            "categories": [
+                {
+                    "id": spec.id,
+                    "name": spec.name,
+                    "description": spec.description,
+                }
+                for spec in WEB_CATEGORIES_6
+            ],
+            "ageDefaults": AGE_TIER_WEB_DEFAULTS,
+            "entries": entries,
+        }
+
+    def _validate_clean_domain_or_400(raw_domain: str) -> str:
+        clean = normalize_domain(raw_domain)
+        if not clean or "." not in clean or any(ch.isspace() for ch in clean):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Tên miền không hợp lệ (VD: example.com).",
+            )
+        return clean
+
+    async def _commit_domain_catalog_overrides(
+        db: Session,
+        device: Device,
+        overrides_list: list[DomainCatalogRuleOverrideSchema],
+        *,
+        actor: str,
+        actor_ip: str | None,
+        action: str,
+        summary: str,
+        old_value: Any,
+        new_value: Any,
+    ) -> OgkStateSnapshotSchema:
+        save_domain_catalog_overrides(device, overrides_list)
+        device.policy_version += 1
+        record_audit_log(
+            db,
+            device_id=device.id,
+            actor=actor,
+            actor_ip=actor_ip,
+            action=action,
+            old_value=old_value,
+            new_value=new_value,
+            details={
+                "summary": summary,
+                "policyVersion": device.policy_version,
+            },
+        )
+        db.commit()
+        db.refresh(device)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
+        await ws_hub.broadcast_to_parents(
+            device.id,
+            "device:snapshot",
+            snapshot.model_dump(),
+        )
+        await ws_hub.broadcast_to_agent(
+            device.id,
+            "policy:updated",
+            {"policyVersion": device.policy_version},
+        )
+        return snapshot
+
+    @app.post(
+        "/api/v1/devices/{device_id}/domain-catalog/entries",
+        response_model=OgkStateSnapshotSchema,
+    )
+    async def add_device_domain_catalog_entry(
+        device_id: str,
+        request: Request,
+        body: UpsertDomainCatalogEntryBody,
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> OgkStateSnapshotSchema:
+        device = get_owned_device_or_404(db, device_id, parent)
+        clean_domain = _validate_clean_domain_or_400(body.domain)
+        overrides_map = {
+            o.domain: o for o in load_domain_catalog_overrides(device)
+        }
+        existing_ov = overrides_map.get(clean_domain)
+        already_active = (
+            existing_ov is not None and not existing_ov.deleted
+        ) or (
+            clean_domain in DOMAIN_CATEGORY_LOOKUP
+            and (existing_ov is None or not existing_ov.deleted)
+        )
+        if already_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Tên miền này đã có trong bảng phân loại, vui lòng dùng nút Sửa.",
+            )
+
+        overrides_map[clean_domain] = DomainCatalogRuleOverrideSchema(
+            domain=clean_domain,
+            categoryId=body.categoryId,
+            note=body.note.strip(),
+            deleted=False,
+        )
+        cat_label = WEB_CATEGORY_BY_ID[body.categoryId].name
+        return await _commit_domain_catalog_overrides(
+            db,
+            device,
+            list(overrides_map.values()),
+            actor=parent.username,
+            actor_ip=_client_ip(request),
+            action="domain_catalog_entry_added",
+            summary=f"Thêm tên miền {clean_domain} vào nhóm “{cat_label}”.",
+            old_value=None,
+            new_value={"domain": clean_domain, "categoryId": body.categoryId},
+        )
+
+    @app.patch(
+        "/api/v1/devices/{device_id}/domain-catalog/entries",
+        response_model=OgkStateSnapshotSchema,
+    )
+    async def update_device_domain_catalog_entry(
+        device_id: str,
+        request: Request,
+        body: UpsertDomainCatalogEntryBody,
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> OgkStateSnapshotSchema:
+        device = get_owned_device_or_404(db, device_id, parent)
+        clean_domain = _validate_clean_domain_or_400(body.domain)
+        orig_domain = _validate_clean_domain_or_400(
+            body.originalDomain or body.domain
+        )
+        overrides_map = {
+            o.domain: o for o in load_domain_catalog_overrides(device)
+        }
+        old_cat = (
+            overrides_map[orig_domain].categoryId
+            if orig_domain in overrides_map
+            else DOMAIN_CATEGORY_LOOKUP.get(orig_domain, {}).get("categoryId")
+        )
+        if orig_domain != clean_domain:
+            if orig_domain in DOMAIN_CATEGORY_LOOKUP:
+                overrides_map[orig_domain] = DomainCatalogRuleOverrideSchema(
+                    domain=orig_domain,
+                    categoryId=DOMAIN_CATEGORY_LOOKUP[orig_domain]["categoryId"],  # type: ignore[arg-type]
+                    note="",
+                    deleted=True,
+                )
+            else:
+                overrides_map.pop(orig_domain, None)
+
+        overrides_map[clean_domain] = DomainCatalogRuleOverrideSchema(
+            domain=clean_domain,
+            categoryId=body.categoryId,
+            note=body.note.strip(),
+            deleted=False,
+        )
+        cat_label = WEB_CATEGORY_BY_ID[body.categoryId].name
+        return await _commit_domain_catalog_overrides(
+            db,
+            device,
+            list(overrides_map.values()),
+            actor=parent.username,
+            actor_ip=_client_ip(request),
+            action="domain_catalog_entry_updated",
+            summary=f"Cập nhật tên miền {clean_domain} → nhóm “{cat_label}”.",
+            old_value={"domain": orig_domain, "categoryId": old_cat},
+            new_value={"domain": clean_domain, "categoryId": body.categoryId},
+        )
+
+    @app.delete(
+        "/api/v1/devices/{device_id}/domain-catalog/entries",
+        response_model=OgkStateSnapshotSchema,
+    )
+    async def delete_device_domain_catalog_entry(
+        device_id: str,
+        request: Request,
+        domain: str = Query(..., min_length=1, max_length=255),
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> OgkStateSnapshotSchema:
+        device = get_owned_device_or_404(db, device_id, parent)
+        clean_domain = _validate_clean_domain_or_400(domain)
+        overrides_map = {
+            o.domain: o for o in load_domain_catalog_overrides(device)
+        }
+        if clean_domain in DOMAIN_CATEGORY_LOOKUP:
+            overrides_map[clean_domain] = DomainCatalogRuleOverrideSchema(
+                domain=clean_domain,
+                categoryId=DOMAIN_CATEGORY_LOOKUP[clean_domain]["categoryId"],  # type: ignore[arg-type]
+                note="",
+                deleted=True,
+            )
+        elif clean_domain in overrides_map:
+            overrides_map.pop(clean_domain, None)
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Không tìm thấy tên miền cần xóa trong bảng phân loại.",
+            )
+
+        return await _commit_domain_catalog_overrides(
+            db,
+            device,
+            list(overrides_map.values()),
+            actor=parent.username,
+            actor_ip=_client_ip(request),
+            action="domain_catalog_entry_deleted",
+            summary=f"Xóa tên miền {clean_domain} khỏi bảng phân loại.",
+            old_value={"domain": clean_domain},
+            new_value={"deleted": True},
+        )
+
+    @app.post(
+        "/api/v1/devices/{device_id}/domain-catalog/reset",
+        response_model=OgkStateSnapshotSchema,
+    )
+    async def reset_device_domain_catalog(
+        device_id: str,
+        request: Request,
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> OgkStateSnapshotSchema:
+        device = get_owned_device_or_404(db, device_id, parent)
+        return await _commit_domain_catalog_overrides(
+            db,
+            device,
+            [],
+            actor=parent.username,
+            actor_ip=_client_ip(request),
+            action="domain_catalog_reset",
+            summary="Khôi phục bảng phân loại tên miền 6 nhóm về mặc định.",
+            old_value={"overrideCount": len(load_domain_catalog_overrides(device))},
+            new_value={"overrideCount": 0},
+        )
+
+    @app.get(
+        "/api/v1/devices/{device_id}/dns/benchmark-dataset",
+        response_model=BenchmarkDatasetConfigSchema,
+    )
+    def get_device_benchmark_dataset(
+        device_id: str,
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> BenchmarkDatasetConfigSchema:
+        device = get_owned_device_or_404(db, device_id, parent)
+        return load_benchmark_dataset_config(device)
+
+    @app.put(
+        "/api/v1/devices/{device_id}/dns/benchmark-dataset",
+        response_model=OgkStateSnapshotSchema,
+    )
+    async def update_device_benchmark_dataset(
+        device_id: str,
+        request: Request,
+        body: UpdateBenchmarkDatasetBody,
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> OgkStateSnapshotSchema:
+        device = get_owned_device_or_404(db, device_id, parent)
+        if body.resetToDefault:
+            save_benchmark_dataset_config(device, None)
+            next_cfg = default_benchmark_dataset_config()
+            summary = "Khôi phục bộ dữ liệu kiểm thử lọc web 6 nhóm & 50/20 về mặc định."
+        else:
+            current = load_benchmark_dataset_config(device)
+            groups = dict(current.suggestedGroups)
+            if body.suggestedGroups is not None:
+                for gid, domains in body.suggestedGroups.items():
+                    cleaned: list[str] = []
+                    seen: set[str] = set()
+                    for raw_d in domains:
+                        nd = normalize_domain(raw_d)
+                        if nd and "." in nd and nd not in seen:
+                            seen.add(nd)
+                            cleaned.append(nd)
+                    groups[gid] = cleaned
+
+            def _sanitize_list(raw_list: list[str] | None, fallback: list[str]) -> list[str]:
+                if raw_list is None:
+                    return list(fallback)
+                cleaned: list[str] = []
+                seen: set[str] = set()
+                for raw_d in raw_list:
+                    nd = normalize_domain(raw_d)
+                    if nd and "." in nd and nd not in seen:
+                        seen.add(nd)
+                        cleaned.append(nd)
+                return cleaned
+
+            next_cfg = BenchmarkDatasetConfigSchema(
+                suggestedGroups=groups,
+                block50Domains=_sanitize_list(body.block50Domains, current.block50Domains),
+                edu20Domains=_sanitize_list(body.edu20Domains, current.edu20Domains),
+            )
+            save_benchmark_dataset_config(device, next_cfg)
+            total_suggested = sum(len(v) for v in next_cfg.suggestedGroups.values())
+            summary = (
+                f"Cập nhật bộ dữ liệu kiểm thử ({total_suggested} mục 6 nhóm, "
+                f"{len(next_cfg.block50Domains)}/{len(next_cfg.edu20Domains)} kiểm chuẩn)."
+            )
+
+        record_audit_log(
+            db,
+            device_id=device.id,
+            actor=parent.username,
+            actor_ip=_client_ip(request),
+            action="benchmark_dataset_updated",
+            old_value=None,
+            new_value={
+                "suggestedTotal": sum(len(v) for v in next_cfg.suggestedGroups.values()),
+                "block50Count": len(next_cfg.block50Domains),
+                "edu20Count": len(next_cfg.edu20Domains),
+            },
+            details={"summary": summary},
+        )
+        db.commit()
+        db.refresh(device)
+        snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
+        await ws_hub.broadcast_to_parents(
+            device.id,
+            "device:snapshot",
+            snapshot.model_dump(),
+        )
+        return snapshot
+
     def _build_device_dns_evaluator(device: Device) -> LocalDnsProxyServer:
         cats = serialize_web_categories(device)
         pol_map = {c.id: c.policy.value for c in cats}
+        overrides_list = load_domain_catalog_overrides(device)
+        domain_cat_overrides, excluded_catalog_domains = extract_domain_override_maps(
+            [o.model_dump() for o in overrides_list]
+        )
         game_locked = False
         try:
             budgets = json.loads(getattr(device, "category_budgets_json", "[]") or "[]")
@@ -1773,6 +2124,8 @@ def create_server_app(
                 block_doh=True,
                 game_budget_locked=game_locked,
                 category_policies=pol_map,
+                domain_category_overrides=domain_cat_overrides,
+                excluded_catalog_domains=excluded_catalog_domains,
             )
         )
 
@@ -1796,7 +2149,8 @@ def create_server_app(
     ) -> dict[str, Any]:
         device = get_owned_device_or_404(db, device_id, parent)
         proxy = _build_device_dns_evaluator(device)
-        return proxy.run_benchmark()
+        custom_dataset = load_benchmark_dataset_config(device).model_dump()
+        return proxy.run_benchmark(custom_dataset=custom_dataset)
 
     @app.post(
         "/api/v1/devices/{device_id}/requests/{request_id}",
@@ -1825,41 +2179,88 @@ def create_server_app(
 
         old_status = req_row.status
         req_row.status = body.decision
+        unlock_cmd: RemoteCommandModel | None = None
         if body.decision == "approved":
             if req_row.req_type == "extra_time" and req_row.minutes_delta:
-                device.bonus_minutes += req_row.minutes_delta
-                device.entertainment_remaining += req_row.minutes_delta
+                _, _, _, today_base = resolve_effective_limits(device)
+                prev_limit = today_base + max(0, int(device.bonus_minutes))
+                used_mins = int(device.used_minutes_today or 0)
+                if device.limit_paused_today:
+                    device.limit_paused_today = False
+                delta = int(req_row.minutes_delta)
+                if used_mins > prev_limit:
+                    delta = (used_mins - prev_limit) + int(req_row.minutes_delta)
+                device.bonus_minutes += delta
+                device.entertainment_remaining += int(req_row.minutes_delta)
+                device.grace_remaining_seconds = 0
+                device.active_warning_level = None
+                device.quota_locked = False
                 reevaluate_device_quota_lock(device)
+                device.policy_version += 1
             elif req_row.req_type == "open_app":
                 title_lower = (req_row.title or "").lower()
-                matched_any = False
-                for app_rule in device.apps:
-                    if app_rule.name.lower() in title_lower:
-                        app_rule.enabled = True
-                        app_rule.block_reason = None
-                        app_rule.block_duration_label = None
-                        app_rule.block_until = None
-                        matched_any = True
-                for web_cat in device.web_categories:
-                    if web_cat.name.lower() in title_lower:
-                        web_cat.policy = "allow"
-                        web_cat.reason = None
-                        matched_any = True
-                if not matched_any:
-                    puzzle = (
-                        db.query(DeviceAppRule)
-                        .filter(
-                            DeviceAppRule.device_id == device.id,
-                            DeviceAppRule.app_id == "app-puzzle",
-                        )
-                        .first()
+                is_device_unlock = any(
+                    kw in title_lower
+                    for kw in (
+                        "mở khóa thiết bị",
+                        "mo khoa thiet bi",
+                        "mở khóa máy",
+                        "mo khoa may",
+                        "unlock device",
                     )
-                    if puzzle:
-                        puzzle.enabled = True
-                        puzzle.block_reason = None
-                        puzzle.block_duration_label = None
-                        puzzle.block_until = None
-            device.policy_version += 1
+                )
+                if is_device_unlock:
+                    unlock_cmd = apply_remote_command_to_device(
+                        db,
+                        device,
+                        "unlock",
+                        actor=parent.username,
+                        actor_ip=_client_ip(request),
+                        reason=req_row.reason or req_row.title,
+                    )
+                else:
+                    matched_any = False
+                    for app_rule in device.apps:
+                        if app_rule.name.lower() in title_lower:
+                            app_rule.enabled = True
+                            app_rule.block_reason = None
+                            app_rule.block_duration_label = None
+                            app_rule.block_until = None
+                            matched_any = True
+                    for web_cat in device.web_categories:
+                        if web_cat.name.lower() in title_lower:
+                            web_cat.policy = "allow"
+                            web_cat.reason = None
+                            matched_any = True
+                    if not matched_any and any(
+                        kw in title_lower for kw in ("mở khóa", "mo khoa", "unlock")
+                    ):
+                        unlock_cmd = apply_remote_command_to_device(
+                            db,
+                            device,
+                            "unlock",
+                            actor=parent.username,
+                            actor_ip=_client_ip(request),
+                            reason=req_row.reason or req_row.title,
+                        )
+                    else:
+                        if not matched_any:
+                            puzzle = (
+                                db.query(DeviceAppRule)
+                                .filter(
+                                    DeviceAppRule.device_id == device.id,
+                                    DeviceAppRule.app_id == "app-puzzle",
+                                )
+                                .first()
+                            )
+                            if puzzle:
+                                puzzle.enabled = True
+                                puzzle.block_reason = None
+                                puzzle.block_duration_label = None
+                                puzzle.block_until = None
+                        device.policy_version += 1
+            else:
+                device.policy_version += 1
 
         record_audit_log(
             db,
@@ -1873,6 +2274,44 @@ def create_server_app(
         )
         db.commit()
         db.refresh(device)
+
+        if unlock_cmd is not None:
+            notice_payload = RemoteCommandNoticeSchema(
+                id=unlock_cmd.id,
+                type="unlock",
+                title=unlock_cmd.title,
+                message=unlock_cmd.message,
+                sentAt=unlock_cmd.sent_at,
+            )
+            agent_cmd_payload = {
+                "id": unlock_cmd.id,
+                "type": unlock_cmd.cmd_type,
+                "title": unlock_cmd.title,
+                "message": unlock_cmd.message,
+                "sentAt": unlock_cmd.sent_at,
+                "payload": {
+                    "policyVersion": device.policy_version,
+                    "bonusMinutes": device.bonus_minutes,
+                    "lockedByParent": bool(device.locked_by_parent),
+                    "limitPausedToday": bool(device.limit_paused_today),
+                    "quotaLocked": bool(getattr(device, "quota_locked", False)),
+                    "scheduleLocked": bool(getattr(device, "schedule_locked", False)),
+                },
+                "policyVersion": device.policy_version,
+            }
+            delivered, ack_data = await ws_hub.push_command_to_agent(
+                device.id, agent_cmd_payload, wait_ack_seconds=2.0
+            )
+            if ack_data:
+                unlock_cmd.status = "acked"
+                unlock_cmd.acked_at = utc_now()
+                db.commit()
+            elif delivered:
+                unlock_cmd.status = "dispatched"
+                db.commit()
+            await ws_hub.broadcast_to_parents(
+                device.id, "remote:command", notice_payload.model_dump()
+            )
 
         snapshot = build_state_snapshot(db, device, cfg, ws_hub=ws_hub)
         await ws_hub.broadcast_to_parents(

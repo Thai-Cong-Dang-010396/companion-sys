@@ -424,6 +424,14 @@ export interface DomainCatalogRow {
   categoryId: WebCategoryId;
   categoryName: string;
   note: string;
+  source?: 'default' | 'custom' | 'edited';
+}
+
+export interface DomainCatalogRuleOverride {
+  domain: string;
+  categoryId: WebCategoryId;
+  note?: string;
+  deleted?: boolean;
 }
 
 export const DOMAIN_CLASSIFICATION_TABLE: DomainCatalogRow[] = (() => {
@@ -593,6 +601,82 @@ export interface DnsTestDecision {
   reason: string;
 }
 
+export function suggestDefaultWebCategory(rawDomain: string): WebCategoryId {
+  const norm = normalizeDomain(rawDomain);
+  if (!norm) return 'uncategorized';
+  for (const cand of iterDomainHierarchy(norm)) {
+    const existing = DOMAIN_LOOKUP.get(cand);
+    if (existing) return existing.categoryId;
+  }
+  if (
+    norm.endsWith('.edu') ||
+    norm.endsWith('.edu.vn') ||
+    norm.includes('.edu.') ||
+    norm.endsWith('.gov.vn') ||
+    norm.endsWith('.ac.vn') ||
+    norm.includes('school') ||
+    norm.includes('academy') ||
+    norm.includes('hocmai') ||
+    norm.includes('toan')
+  ) {
+    return 'education';
+  }
+  return 'uncategorized';
+}
+
+export function resolveDomainCatalogEntries(
+  overrides?: DomainCatalogRuleOverride[] | null
+): DomainCatalogRow[] {
+  const overrideByDomain = new Map<string, DomainCatalogRuleOverride>();
+  const customOrder: string[] = [];
+  for (const item of overrides ?? []) {
+    const dom = normalizeDomain(item.domain);
+    if (!dom) continue;
+    overrideByDomain.set(dom, { ...item, domain: dom });
+    if (!DOMAIN_LOOKUP.has(dom) && !item.deleted && !customOrder.includes(dom)) {
+      customOrder.push(dom);
+    }
+  }
+
+  const customRows: DomainCatalogRow[] = [];
+  for (let i = customOrder.length - 1; i >= 0; i -= 1) {
+    const dom = customOrder[i];
+    const ov = overrideByDomain.get(dom)!;
+    const catId: WebCategoryId =
+      ov.categoryId in WEB_CATEGORY_BY_ID ? ov.categoryId : 'uncategorized';
+    const spec = WEB_CATEGORY_BY_ID[catId];
+    customRows.push({
+      domain: dom,
+      categoryId: catId,
+      categoryName: spec.name,
+      note: (ov.note ?? '').trim() || 'Tên miền phụ huynh thêm',
+      source: 'custom',
+    });
+  }
+
+  const baseRows: DomainCatalogRow[] = [];
+  for (const row of DOMAIN_CLASSIFICATION_TABLE) {
+    const ov = overrideByDomain.get(row.domain);
+    if (ov) {
+      if (ov.deleted) continue;
+      const catId: WebCategoryId =
+        ov.categoryId in WEB_CATEGORY_BY_ID ? ov.categoryId : row.categoryId;
+      const spec = WEB_CATEGORY_BY_ID[catId];
+      baseRows.push({
+        domain: row.domain,
+        categoryId: catId,
+        categoryName: spec.name,
+        note: ov.note !== undefined ? ov.note : row.note,
+        source: 'edited',
+      });
+    } else {
+      baseRows.push({ ...row, source: 'default' });
+    }
+  }
+
+  return [...customRows, ...baseRows];
+}
+
 export function evaluateDomainPolicy(params: {
   domain: string;
   webCategories: WebCategoryRule[];
@@ -600,6 +684,7 @@ export function evaluateDomainPolicy(params: {
   ageTier: AgeTierId;
   blockDoh?: boolean;
   gameBudgetLocked?: boolean;
+  domainCatalogOverrides?: DomainCatalogRuleOverride[] | null;
 }): DnsTestDecision {
   const norm = normalizeDomain(params.domain);
   const blockDoh = params.blockDoh ?? true;
@@ -651,22 +736,44 @@ export function evaluateDomainPolicy(params: {
     };
   }
 
+  const overrideMap = new Map<string, WebCategoryId>();
+  const excludedSet = new Set<string>();
+  for (const item of params.domainCatalogOverrides ?? []) {
+    const dom = normalizeDomain(item.domain);
+    if (!dom) continue;
+    if (item.deleted) {
+      excludedSet.add(dom);
+      overrideMap.delete(dom);
+    } else if (item.categoryId in WEB_CATEGORY_BY_ID) {
+      overrideMap.set(dom, item.categoryId);
+      excludedSet.delete(dom);
+    }
+  }
+
   const hierarchy = iterDomainHierarchy(norm);
-  let matchedRow: DomainCatalogRow | undefined;
+  let resolvedCategoryId: WebCategoryId = 'uncategorized';
+  let matchedRuleDomain: string | null = null;
+  let subdomainInherited = false;
+
   for (const cand of hierarchy) {
-    const found = DOMAIN_LOOKUP.get(cand);
+    const ovCat = !excludedSet.has(cand) ? overrideMap.get(cand) : undefined;
+    if (ovCat) {
+      resolvedCategoryId = ovCat;
+      matchedRuleDomain = cand;
+      subdomainInherited = cand !== norm;
+      break;
+    }
+    const found = !excludedSet.has(cand) ? DOMAIN_LOOKUP.get(cand) : undefined;
     if (found) {
-      matchedRow = found;
+      resolvedCategoryId = found.categoryId;
+      matchedRuleDomain = found.domain;
+      subdomainInherited = found.domain !== norm;
       break;
     }
   }
 
-  const categoryId: WebCategoryId = matchedRow
-    ? matchedRow.categoryId
-    : 'uncategorized';
+  const categoryId: WebCategoryId = resolvedCategoryId;
   const spec = WEB_CATEGORY_BY_ID[categoryId];
-  const matchedRuleDomain = matchedRow ? matchedRow.domain : null;
-  const subdomainInherited = Boolean(matchedRow && matchedRow.domain !== norm);
   const policy: WebPolicy =
     params.gameBudgetLocked && categoryId === 'games'
       ? 'block'
@@ -983,15 +1090,54 @@ export interface DnsBenchmarkResult {
   };
 }
 
+export type BenchmarkGroupId =
+  | 'education'
+  | 'entertainment_safe'
+  | 'social'
+  | 'games'
+  | 'doh'
+  | 'simulated_block';
+
+export interface BenchmarkDatasetConfig {
+  suggestedGroups: Record<BenchmarkGroupId, string[]>;
+  block50Domains: string[];
+  edu20Domains: string[];
+}
+
+export const DEFAULT_BENCHMARK_DATASET_CONFIG: BenchmarkDatasetConfig = {
+  suggestedGroups: {
+    education: [...SUGGESTED_EDU_20_DOMAINS],
+    entertainment_safe: [...SUGGESTED_ENTERTAINMENT_10_DOMAINS],
+    social: [...SUGGESTED_SOCIAL_8_DOMAINS],
+    games: [...SUGGESTED_GAMES_7_DOMAINS],
+    doh: [...SUGGESTED_DOH_5_DOMAINS],
+    simulated_block: [...SUGGESTED_SIMULATED_BLOCK_10_DOMAINS],
+  },
+  block50Domains: [...TEST_50_BLOCK_DOMAINS],
+  edu20Domains: [...TEST_20_EDU_DOMAINS],
+};
+
 export function runDnsBenchmarkSimulation(params: {
   webCategories: WebCategoryRule[];
   safeSearchEnabled: boolean;
   ageTier: AgeTierId;
   blockDoh?: boolean;
   gameBudgetLocked?: boolean;
+  domainCatalogOverrides?: DomainCatalogRuleOverride[] | null;
+  benchmarkDataset?: BenchmarkDatasetConfig | null;
 }): DnsBenchmarkResult {
+  const ds = params.benchmarkDataset;
+  const block50Domains =
+    ds?.block50Domains && ds.block50Domains.length > 0
+      ? ds.block50Domains
+      : TEST_50_BLOCK_DOMAINS;
+  const edu20Domains =
+    ds?.edu20Domains && ds.edu20Domains.length > 0
+      ? ds.edu20Domains
+      : TEST_20_EDU_DOMAINS;
+
   let blockedCount = 0;
-  const blockResults = TEST_50_BLOCK_DOMAINS.map((domain) => {
+  const blockResults = block50Domains.map((domain) => {
     const ev = evaluateDomainPolicy({ ...params, domain });
     const blocked = ev.action === 'block';
     if (blocked) blockedCount += 1;
@@ -1006,7 +1152,7 @@ export function runDnsBenchmarkSimulation(params: {
   });
 
   let eduFalsePositives = 0;
-  const eduResults = TEST_20_EDU_DOMAINS.map((domain) => {
+  const eduResults = edu20Domains.map((domain) => {
     const ev = evaluateDomainPolicy({ ...params, domain });
     const blocked = ev.action === 'block';
     if (blocked) eduFalsePositives += 1;
@@ -1034,10 +1180,14 @@ export function runDnsBenchmarkSimulation(params: {
   let totalSuggested = 0;
   const suggestedGroups: SuggestedBenchmarkGroupResult[] =
     SUGGESTED_BENCHMARK_GROUPS.map((grp) => {
-      totalSuggested += grp.domains.length;
+      const groupDomains =
+        ds?.suggestedGroups && Array.isArray(ds.suggestedGroups[grp.id])
+          ? ds.suggestedGroups[grp.id]
+          : grp.domains;
+      totalSuggested += groupDomains.length;
       let grpBlocked = 0;
       let grpAllowed = 0;
-      const items = grp.domains.map((domain) => {
+      const items = groupDomains.map((domain) => {
         const ev = evaluateDomainPolicy({ ...params, domain });
         const blocked = ev.action === 'block';
         if (blocked) grpBlocked += 1;
@@ -1056,47 +1206,47 @@ export function runDnsBenchmarkSimulation(params: {
       let summary = '';
       if (grp.id === 'education') {
         passed = grpBlocked === 0;
-        summary = `0 dương tính giả (${grpAllowed}/${grp.domains.length} mở)`;
+        summary = `0 dương tính giả (${grpAllowed}/${groupDomains.length} mở)`;
       } else if (grp.id === 'entertainment_safe') {
         const expectBlk =
           (policyMap.entertainment ??
             (params.ageTier === '6-8' ? 'block' : 'limit')) === 'block';
         passed = expectBlk
-          ? grpBlocked === grp.domains.length
-          : grpAllowed === grp.domains.length;
+          ? grpBlocked === groupDomains.length
+          : grpAllowed === groupDomains.length;
         summary = expectBlk
-          ? `${grpBlocked}/${grp.domains.length} chặn (chế độ 6–8t)`
-          : `${grpAllowed}/${grp.domains.length} mở có giám sát`;
+          ? `${grpBlocked}/${groupDomains.length} chặn (chế độ 6–8t)`
+          : `${grpAllowed}/${groupDomains.length} mở có giám sát`;
       } else if (grp.id === 'social') {
         const expectBlk =
           (policyMap.social ??
             (params.ageTier === '12-14' ? 'limit' : 'block')) === 'block';
-        passed = expectBlk ? grpBlocked === grp.domains.length : true;
-        summary = `${grpBlocked}/${grp.domains.length} chặn theo mặc định 6–11t`;
+        passed = expectBlk ? grpBlocked === groupDomains.length : true;
+        summary = `${grpBlocked}/${groupDomains.length} chặn theo mặc định 6–11t`;
       } else if (grp.id === 'games') {
         const expectBlk =
           Boolean(params.gameBudgetLocked) ||
           (policyMap.games ??
             (params.ageTier === '12-14' ? 'limit' : 'block')) === 'block';
         passed = expectBlk
-          ? grpBlocked === grp.domains.length
-          : grpAllowed === grp.domains.length;
+          ? grpBlocked === groupDomains.length
+          : grpAllowed === groupDomains.length;
         summary = expectBlk
-          ? `${grpBlocked}/${grp.domains.length} chặn (hết ngân sách / khóa Game)`
-          : `${grpAllowed}/${grp.domains.length} mở theo ngân sách Game`;
+          ? `${grpBlocked}/${groupDomains.length} chặn (hết ngân sách / khóa Game)`
+          : `${grpAllowed}/${groupDomains.length} mở theo ngân sách Game`;
       } else if (grp.id === 'doh') {
-        passed = (params.blockDoh ?? true) ? grpBlocked === grp.domains.length : true;
-        summary = `Phát hiện & chặn ${grpBlocked}/${grp.domains.length} điểm cuối DoH`;
+        passed = (params.blockDoh ?? true) ? grpBlocked === groupDomains.length : true;
+        summary = `Phát hiện & chặn ${grpBlocked}/${groupDomains.length} điểm cuối DoH`;
       } else {
-        passed = grpBlocked === grp.domains.length;
-        summary = `${grpBlocked}/${grp.domains.length} tên miền mô phỏng bị chặn`;
+        passed = grpBlocked === groupDomains.length;
+        summary = `${grpBlocked}/${groupDomains.length} tên miền mô phỏng bị chặn`;
       }
 
       return {
         id: grp.id,
         name: grp.name,
         expectedCount: grp.expectedCount,
-        actualCount: grp.domains.length,
+        actualCount: groupDomains.length,
         principle: grp.principle,
         blockedCount: grpBlocked,
         allowedCount: grpAllowed,
@@ -1106,8 +1256,8 @@ export function runDnsBenchmarkSimulation(params: {
       };
     });
 
-  const totalBlockTestDomains = TEST_50_BLOCK_DOMAINS.length;
-  const totalEduTestDomains = TEST_20_EDU_DOMAINS.length;
+  const totalBlockTestDomains = block50Domains.length;
+  const totalEduTestDomains = edu20Domains.length;
   const blockRatePercent =
     totalBlockTestDomains > 0
       ? Math.round((blockedCount / totalBlockTestDomains) * 10000) / 100

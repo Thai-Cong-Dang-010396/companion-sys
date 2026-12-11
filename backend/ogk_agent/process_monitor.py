@@ -476,6 +476,7 @@ def _scan_windows_installed_apps() -> list[dict[str, Any]]:
             ps_exe = str(ps_candidate) if ps_candidate.is_file() else (shutil.which("powershell.exe") or "powershell")
             res = subprocess.run(
                 [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=4.5,

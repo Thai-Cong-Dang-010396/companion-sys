@@ -9,10 +9,14 @@ import {
 } from '../data/initialData';
 import {
   AGE_TIER_WEB_DEFAULTS,
+  DEFAULT_BENCHMARK_DATASET_CONFIG,
   DOMAIN_CLASSIFICATION_TABLE,
   WEB_CATEGORIES_6,
+  WEB_CATEGORY_BY_ID,
   evaluateDomainPolicy,
   getDefaultWebCategoriesForAge,
+  normalizeDomain,
+  resolveDomainCatalogEntries,
   runDnsBenchmarkSimulation,
 } from '../data/domainCatalog';
 import {
@@ -40,6 +44,8 @@ import type {
   AgentEnrollResponse,
   AgentStatusResponse,
   AuditLogEntry,
+  BenchmarkDatasetConfig,
+  BenchmarkGroupId,
   BlockedProcessPopup,
   CategoryBudgetInput,
   ChildProfileItem,
@@ -50,6 +56,7 @@ import type {
   DnsProxyStats,
   DnsTestResult,
   DomainCatalogResponse,
+  DomainCatalogRuleOverride,
   EnrollmentCodeResponse,
   EnrollmentCodeStatusResponse,
   OgkServerEvent,
@@ -60,8 +67,10 @@ import type {
   TopDomainItem,
   TotpSetupBundle,
   UpdateAgeProfilePayload,
+  UpdateBenchmarkDatasetPayload,
   UpdateChildProfilePayload,
   UpdateDeviceProfilePayload,
+  UpsertDomainCatalogEntryPayload,
   WipeChildDataResponse,
 } from './types';
 
@@ -362,6 +371,8 @@ export class OgkMockAdapter {
       ],
       blockedPopups: [],
       dnsStats: this.createDefaultDnsStats(),
+      domainCatalogOverrides: [],
+      benchmarkDataset: structuredClone(DEFAULT_BENCHMARK_DATASET_CONFIG),
     };
   }
 
@@ -1284,6 +1295,7 @@ export class OgkMockAdapter {
       ageTier: this.state.selectedAgeTier,
       blockDoh: true,
       gameBudgetLocked,
+      domainCatalogOverrides: this.state.domainCatalogOverrides,
     });
     const stats = this.state.dnsStats ?? this.createDefaultDnsStats();
     stats.totalQueries += 1;
@@ -1383,20 +1395,234 @@ export class OgkMockAdapter {
       ageTier: this.state.selectedAgeTier,
       blockDoh: true,
       gameBudgetLocked,
+      domainCatalogOverrides: this.state.domainCatalogOverrides,
+      benchmarkDataset: this.state.benchmarkDataset,
     });
   }
 
   public async getDomainCatalog(): Promise<DomainCatalogResponse> {
+    const entries = resolveDomainCatalogEntries(
+      this.state.domainCatalogOverrides
+    );
     return {
-      totalCount: DOMAIN_CLASSIFICATION_TABLE.length,
+      totalCount: entries.length,
+      overrideCount: (this.state.domainCatalogOverrides ?? []).length,
       categories: WEB_CATEGORIES_6.map((s) => ({
         id: s.id,
         name: s.name,
         description: s.description,
       })),
       ageDefaults: AGE_TIER_WEB_DEFAULTS,
-      entries: DOMAIN_CLASSIFICATION_TABLE,
+      entries,
     };
+  }
+
+  private validateCleanDomain(raw: string): string {
+    const clean = normalizeDomain(raw);
+    if (!clean || !clean.includes('.') || /\s/.test(clean)) {
+      throw new Error('Tên miền không hợp lệ (VD: example.com).');
+    }
+    return clean;
+  }
+
+  public async addDomainCatalogEntry(
+    payload: UpsertDomainCatalogEntryPayload
+  ): Promise<OgkStateSnapshot> {
+    const clean = this.validateCleanDomain(payload.domain);
+    const current = this.state.domainCatalogOverrides ?? [];
+    const map = new Map<string, DomainCatalogRuleOverride>(
+      current.map((item) => [normalizeDomain(item.domain), item])
+    );
+    const builtIn = DOMAIN_CLASSIFICATION_TABLE.some((r) => r.domain === clean);
+    const existingOv = map.get(clean);
+    const alreadyActive =
+      (existingOv && !existingOv.deleted) ||
+      (builtIn && (!existingOv || !existingOv.deleted));
+    if (alreadyActive) {
+      throw new Error(
+        'Tên miền này đã có trong bảng phân loại, vui lòng dùng nút Sửa.'
+      );
+    }
+    map.set(clean, {
+      domain: clean,
+      categoryId: payload.categoryId,
+      note: (payload.note ?? '').trim(),
+      deleted: false,
+    });
+    this.state.domainCatalogOverrides = Array.from(map.values());
+    const catLabel = WEB_CATEGORY_BY_ID[payload.categoryId].name;
+    this.pushAuditLog(
+      'Phụ huynh',
+      'domain_catalog_entry_added',
+      `Thêm tên miền ${clean} vào nhóm “${catLabel}”.`
+    );
+    const snap = await this.getSnapshot();
+    this.emit({ type: 'device:snapshot', payload: snap });
+    return snap;
+  }
+
+  public async updateDomainCatalogEntry(
+    payload: UpsertDomainCatalogEntryPayload
+  ): Promise<OgkStateSnapshot> {
+    const clean = this.validateCleanDomain(payload.domain);
+    const orig = this.validateCleanDomain(
+      payload.originalDomain || payload.domain
+    );
+    const current = this.state.domainCatalogOverrides ?? [];
+    const map = new Map<string, DomainCatalogRuleOverride>(
+      current.map((item) => [normalizeDomain(item.domain), item])
+    );
+    if (orig !== clean) {
+      const builtInOrig = DOMAIN_CLASSIFICATION_TABLE.find(
+        (r) => r.domain === orig
+      );
+      if (builtInOrig) {
+        map.set(orig, {
+          domain: orig,
+          categoryId: builtInOrig.categoryId,
+          note: '',
+          deleted: true,
+        });
+      } else {
+        map.delete(orig);
+      }
+    }
+    map.set(clean, {
+      domain: clean,
+      categoryId: payload.categoryId,
+      note: (payload.note ?? '').trim(),
+      deleted: false,
+    });
+    this.state.domainCatalogOverrides = Array.from(map.values());
+    const catLabel = WEB_CATEGORY_BY_ID[payload.categoryId].name;
+    this.pushAuditLog(
+      'Phụ huynh',
+      'domain_catalog_entry_updated',
+      `Cập nhật tên miền ${clean} → nhóm “${catLabel}”.`
+    );
+    const snap = await this.getSnapshot();
+    this.emit({ type: 'device:snapshot', payload: snap });
+    return snap;
+  }
+
+  public async deleteDomainCatalogEntry(
+    domain: string
+  ): Promise<OgkStateSnapshot> {
+    const clean = this.validateCleanDomain(domain);
+    const current = this.state.domainCatalogOverrides ?? [];
+    const map = new Map<string, DomainCatalogRuleOverride>(
+      current.map((item) => [normalizeDomain(item.domain), item])
+    );
+    const builtIn = DOMAIN_CLASSIFICATION_TABLE.find(
+      (r) => r.domain === clean
+    );
+    if (builtIn) {
+      map.set(clean, {
+        domain: clean,
+        categoryId: builtIn.categoryId,
+        note: '',
+        deleted: true,
+      });
+    } else if (map.has(clean)) {
+      map.delete(clean);
+    } else {
+      throw new Error('Không tìm thấy tên miền cần xóa trong bảng phân loại.');
+    }
+    this.state.domainCatalogOverrides = Array.from(map.values());
+    this.pushAuditLog(
+      'Phụ huynh',
+      'domain_catalog_entry_deleted',
+      `Xóa tên miền ${clean} khỏi bảng phân loại.`
+    );
+    const snap = await this.getSnapshot();
+    this.emit({ type: 'device:snapshot', payload: snap });
+    return snap;
+  }
+
+  public async resetDomainCatalog(): Promise<OgkStateSnapshot> {
+    this.state.domainCatalogOverrides = [];
+    this.pushAuditLog(
+      'Phụ huynh',
+      'domain_catalog_reset',
+      'Khôi phục bảng phân loại tên miền 6 nhóm về mặc định.'
+    );
+    const snap = await this.getSnapshot();
+    this.emit({ type: 'device:snapshot', payload: snap });
+    return snap;
+  }
+
+  public async getBenchmarkDataset(): Promise<BenchmarkDatasetConfig> {
+    return structuredClone(
+      this.state.benchmarkDataset ?? DEFAULT_BENCHMARK_DATASET_CONFIG
+    );
+  }
+
+  public async updateBenchmarkDataset(
+    payload: UpdateBenchmarkDatasetPayload
+  ): Promise<OgkStateSnapshot> {
+    if (payload.resetToDefault) {
+      this.state.benchmarkDataset = structuredClone(
+        DEFAULT_BENCHMARK_DATASET_CONFIG
+      );
+      this.pushAuditLog(
+        'Phụ huynh',
+        'benchmark_dataset_updated',
+        'Khôi phục bộ dữ liệu kiểm thử lọc web 6 nhóm & 50/20 về mặc định.'
+      );
+    } else {
+      const sanitizeList = (
+        list: string[] | undefined,
+        fallback: string[]
+      ): string[] => {
+        if (!list) return [...fallback];
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const raw of list) {
+          const nd = normalizeDomain(raw);
+          if (nd && nd.includes('.') && !seen.has(nd)) {
+            seen.add(nd);
+            out.push(nd);
+          }
+        }
+        return out;
+      };
+      const curr =
+        this.state.benchmarkDataset ?? DEFAULT_BENCHMARK_DATASET_CONFIG;
+      const nextGroups: Record<BenchmarkGroupId, string[]> = {
+        ...curr.suggestedGroups,
+      };
+      if (payload.suggestedGroups) {
+        for (const key of Object.keys(
+          payload.suggestedGroups
+        ) as BenchmarkGroupId[]) {
+          const val = payload.suggestedGroups[key];
+          if (val) {
+            nextGroups[key] = sanitizeList(val, curr.suggestedGroups[key] ?? []);
+          }
+        }
+      }
+      const nextCfg: BenchmarkDatasetConfig = {
+        suggestedGroups: nextGroups,
+        block50Domains: sanitizeList(
+          payload.block50Domains,
+          curr.block50Domains
+        ),
+        edu20Domains: sanitizeList(payload.edu20Domains, curr.edu20Domains),
+      };
+      this.state.benchmarkDataset = nextCfg;
+      const totalSuggested = Object.values(nextCfg.suggestedGroups).reduce(
+        (acc, arr) => acc + arr.length,
+        0
+      );
+      this.pushAuditLog(
+        'Phụ huynh',
+        'benchmark_dataset_updated',
+        `Cập nhật bộ dữ liệu kiểm thử (${totalSuggested} mục 6 nhóm, ${nextCfg.block50Domains.length}/${nextCfg.edu20Domains.length} kiểm chuẩn).`
+      );
+    }
+    const snap = await this.getSnapshot();
+    this.emit({ type: 'device:snapshot', payload: snap });
+    return snap;
   }
 
   public async acknowledgeBlockedPopup(
@@ -1457,39 +1683,81 @@ export class OgkMockAdapter {
 
     if (decision === 'approved' && target) {
       if (target.type === 'extra_time' && target.minutesDelta) {
-        this.state.bonusMinutes += target.minutesDelta;
+        this.advanceQuotaClock();
+        const prevLimit = this.resolveEffectiveLimits().effectiveDailyLimit;
+        if (this.state.limitPausedToday) {
+          this.state.limitPausedToday = false;
+        }
+        let effectiveDelta = target.minutesDelta;
+        if (
+          this.activeSecondsToday > prevLimit * 60 ||
+          this.state.usedMinutesToday > prevLimit
+        ) {
+          const overMins =
+            Math.max(
+              this.state.usedMinutesToday,
+              Math.ceil(this.activeSecondsToday / 60)
+            ) - prevLimit;
+          effectiveDelta = Math.max(target.minutesDelta, overMins + target.minutesDelta);
+        }
+        this.state.bonusMinutes += effectiveDelta;
         this.state.entertainmentRemaining += target.minutesDelta;
+        this.graceRemainingSeconds = 0;
+        this.state.graceRemainingSeconds = 0;
+        this.state.quotaLocked = false;
+        this.state.activeWarningLevel = null;
         this.reevaluateQuotaLock(false);
         if (!this.state.quotaLocked && this.state.remoteNotice?.id.startsWith('quota-lock-')) {
           this.state.remoteNotice = null;
         }
       } else if (target.type === 'open_app') {
         const titleLower = target.title.toLowerCase();
-        let matched = false;
-        this.state.apps = this.state.apps.map((app) => {
-          if (titleLower.includes(app.name.toLowerCase())) {
-            matched = true;
-            return {
-              ...app,
-              enabled: true,
-              blockReason: null,
-              blockDurationLabel: null,
-              blockUntil: null,
-            };
+        const isDeviceUnlock =
+          titleLower.includes('mở khóa thiết bị') ||
+          titleLower.includes('mo khoa thiet bi') ||
+          titleLower.includes('mở khóa máy') ||
+          titleLower.includes('mo khoa may') ||
+          titleLower.includes('unlock device');
+        if (isDeviceUnlock) {
+          await this.sendRemoteCommand('unlock', {
+            reason: target.reason || target.title,
+          });
+        } else {
+          let matched = false;
+          this.state.apps = this.state.apps.map((app) => {
+            if (titleLower.includes(app.name.toLowerCase())) {
+              matched = true;
+              return {
+                ...app,
+                enabled: true,
+                blockReason: null,
+                blockDurationLabel: null,
+                blockUntil: null,
+              };
+            }
+            return app;
+          });
+          this.state.webCategories = this.state.webCategories.map((cat) => {
+            if (titleLower.includes(cat.name.toLowerCase())) {
+              matched = true;
+              return { ...cat, policy: 'allow', reason: null };
+            }
+            return cat;
+          });
+          if (
+            !matched &&
+            (titleLower.includes('mở khóa') ||
+              titleLower.includes('mo khoa') ||
+              titleLower.includes('unlock'))
+          ) {
+            await this.sendRemoteCommand('unlock', {
+              reason: target.reason || target.title,
+            });
+          } else if (!matched) {
+            this.state.apps = this.state.apps.map((app) =>
+              app.id === 'app-puzzle' ? { ...app, enabled: true } : app
+            );
           }
-          return app;
-        });
-        this.state.webCategories = this.state.webCategories.map((cat) => {
-          if (titleLower.includes(cat.name.toLowerCase())) {
-            matched = true;
-            return { ...cat, policy: 'allow', reason: null };
-          }
-          return cat;
-        });
-        if (!matched) {
-          this.state.apps = this.state.apps.map((app) =>
-            app.id === 'app-puzzle' ? { ...app, enabled: true } : app
-          );
         }
       }
     }
@@ -1573,8 +1841,13 @@ export class OgkMockAdapter {
       };
     } else if (type === 'unlock') {
       this.state.lockedByParent = false;
-      if (this.state.quotaLocked || this.graceRemainingSeconds > 0) {
+      if (
+        this.state.quotaLocked ||
+        this.graceRemainingSeconds > 0 ||
+        this.state.scheduleLocked
+      ) {
         this.state.quotaLocked = false;
+        this.state.scheduleLocked = false;
         this.graceRemainingSeconds = 0;
         this.state.graceRemainingSeconds = 0;
         this.state.activeWarningLevel = null;

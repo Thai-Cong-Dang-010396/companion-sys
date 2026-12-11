@@ -14,17 +14,23 @@ import type {
   WeeklyUsageDay,
 } from '../types';
 import type {
+  BenchmarkDatasetConfig,
+  BenchmarkGroupId,
   DnsBenchmarkResult,
   DnsTestDecision,
   DomainCatalogRow,
+  DomainCatalogRuleOverride,
   SuggestedBenchmarkGroupResult,
 } from '../data/domainCatalog';
 import type { SafetyExceptionItem } from '../data/safetyPolicy';
 
 export type {
+  BenchmarkDatasetConfig,
+  BenchmarkGroupId,
   DnsBenchmarkResult,
   DnsTestDecision,
   DomainCatalogRow,
+  DomainCatalogRuleOverride,
   SuggestedBenchmarkGroupResult,
 };
 
@@ -279,6 +285,8 @@ export interface OgkStateSnapshot {
   signatureAlg?: string;
   signedAt?: string;
   dnsStats?: DnsProxyStats | null;
+  domainCatalogOverrides?: DomainCatalogRuleOverride[];
+  benchmarkDataset?: BenchmarkDatasetConfig | null;
 }
 
 export interface BlockedProcessPopup {
@@ -371,9 +379,24 @@ export interface DomainCatalogCategoryMeta {
 
 export interface DomainCatalogResponse {
   totalCount: number;
+  overrideCount?: number;
   categories: DomainCatalogCategoryMeta[];
   ageDefaults: Record<AgeTierId, Record<WebCategoryId, WebPolicy>>;
   entries: DomainCatalogRow[];
+}
+
+export interface UpsertDomainCatalogEntryPayload {
+  domain: string;
+  originalDomain?: string;
+  categoryId: WebCategoryId;
+  note?: string;
+}
+
+export interface UpdateBenchmarkDatasetPayload {
+  suggestedGroups?: Partial<Record<BenchmarkGroupId, string[]>>;
+  block50Domains?: string[];
+  edu20Domains?: string[];
+  resetToDefault?: boolean;
 }
 
 export interface CategoryBudgetInput {

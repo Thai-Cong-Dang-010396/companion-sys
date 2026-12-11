@@ -9,7 +9,6 @@ import signal
 import subprocess
 import sys
 import threading
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +21,7 @@ from ogk_agent.config import AgentSettings, default_agent_data_dir, get_agent_se
 from ogk_agent.dns_proxy import LocalDnsProxyServer
 from ogk_agent.local_api import create_agent_local_app
 from ogk_agent.local_store import AgentLocalStore, new_idempotency_key
+from ogk_agent.log_handler import TailWarningErrorFileHandler
 from ogk_agent.process_monitor import (
     discover_installed_and_running_apps,  # noqa: F401
     scan_and_enforce_processes,  # noqa: F401
@@ -53,14 +53,13 @@ def _configure_service_logging() -> Path | None:
         log_dir = default_agent_data_dir() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_file = log_dir / "agent_service.log"
-        handlers.append(
-            RotatingFileHandler(
-                log_file,
-                maxBytes=5 * 1024 * 1024,
-                backupCount=3,
-                encoding="utf-8",
-            )
+        file_handler = TailWarningErrorFileHandler(
+            log_file,
+            max_entries=3,
+            encoding="utf-8",
         )
+        file_handler.setLevel(logging.WARNING)
+        handlers.append(file_handler)
     except Exception:
         pass
 

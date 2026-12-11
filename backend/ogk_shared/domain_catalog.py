@@ -559,12 +559,102 @@ def match_safesearch(domain: str) -> SafeSearchTarget | None:
     return None
 
 
+def extract_domain_override_maps(
+    overrides: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, str], set[str]]:
+    category_overrides: dict[str, str] = {}
+    excluded_domains: set[str] = set()
+    for item in overrides or []:
+        if not isinstance(item, dict):
+            continue
+        dom = normalize_domain(str(item.get("domain") or ""))
+        if not dom:
+            continue
+        if item.get("deleted"):
+            excluded_domains.add(dom)
+            category_overrides.pop(dom, None)
+        else:
+            cat_id = str(item.get("categoryId") or "uncategorized")
+            if cat_id in WEB_CATEGORY_BY_ID:
+                category_overrides[dom] = cat_id
+                excluded_domains.discard(dom)
+    return category_overrides, excluded_domains
+
+
+def resolve_domain_catalog_entries(
+    overrides: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    override_by_domain: dict[str, dict[str, Any]] = {}
+    custom_order: list[str] = []
+    for item in overrides or []:
+        if not isinstance(item, dict):
+            continue
+        dom = normalize_domain(str(item.get("domain") or ""))
+        if not dom:
+            continue
+        override_by_domain[dom] = item
+        if dom not in DOMAIN_CATEGORY_LOOKUP and not item.get("deleted"):
+            if dom not in custom_order:
+                custom_order.append(dom)
+
+    custom_rows: list[dict[str, str]] = []
+    for dom in reversed(custom_order):
+        ov = override_by_domain[dom]
+        cat_id = str(ov.get("categoryId") or "uncategorized")
+        if cat_id not in WEB_CATEGORY_BY_ID:
+            cat_id = "uncategorized"
+        spec = WEB_CATEGORY_BY_ID[cat_id]
+        custom_rows.append(
+            {
+                "domain": dom,
+                "categoryId": cat_id,
+                "categoryName": spec.name,
+                "note": str(ov.get("note") or "").strip() or "Tên miền phụ huynh thêm",
+                "source": "custom",
+            }
+        )
+
+    base_rows: list[dict[str, str]] = []
+    for row in DOMAIN_CLASSIFICATION_TABLE:
+        dom = row["domain"]
+        ov = override_by_domain.get(dom)
+        if ov is not None:
+            if ov.get("deleted"):
+                continue
+            cat_id = str(ov.get("categoryId") or row["categoryId"])
+            if cat_id not in WEB_CATEGORY_BY_ID:
+                cat_id = row["categoryId"]
+            spec = WEB_CATEGORY_BY_ID[cat_id]
+            base_rows.append(
+                {
+                    "domain": dom,
+                    "categoryId": cat_id,
+                    "categoryName": spec.name,
+                    "note": str(ov.get("note") if ov.get("note") is not None else row["note"]),
+                    "source": "edited",
+                }
+            )
+        else:
+            base_rows.append(
+                {
+                    "domain": dom,
+                    "categoryId": row["categoryId"],
+                    "categoryName": row["categoryName"],
+                    "note": row["note"],
+                    "source": "default",
+                }
+            )
+    return custom_rows + base_rows
+
+
 def classify_domain(
     domain: str,
     category_policies: dict[str, str] | None = None,
     custom_blocked_domains: set[str] | frozenset[str] | list[str] | None = None,
     custom_allowed_domains: set[str] | frozenset[str] | list[str] | None = None,
     age_tier: str = "9-11",
+    domain_category_overrides: dict[str, str] | None = None,
+    excluded_catalog_domains: set[str] | frozenset[str] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Classify a domain and resolve subdomain inheritance & effective policy."""
     norm = normalize_domain(domain)
@@ -634,21 +724,28 @@ def classify_domain(
                 "reason": f"Tên miền {cand} (và mọi tên miền con) nằm trong danh sách chặn.",
             }
 
-    # 3. Domain classification table (exact or parent domain -> subdomain inheritance)
-    matched_entry: dict[str, str] | None = None
-    for cand in hierarchy:
-        if cand in DOMAIN_CATEGORY_LOOKUP:
-            matched_entry = DOMAIN_CATEGORY_LOOKUP[cand]
-            break
+    # 3. Domain classification table + parent category overrides (exact or parent domain -> subdomain inheritance)
+    override_map = {
+        normalize_domain(k): v
+        for k, v in (domain_category_overrides or {}).items()
+        if k and v in WEB_CATEGORY_BY_ID
+    }
+    excluded_set = {normalize_domain(d) for d in (excluded_catalog_domains or []) if d}
 
-    if matched_entry is not None:
-        cat_id = matched_entry["categoryId"]
-        matched_domain = matched_entry["domain"]
-        inherited = matched_domain != norm
-    else:
-        cat_id = "uncategorized"
-        matched_domain = None
-        inherited = False
+    cat_id = "uncategorized"
+    matched_domain: str | None = None
+    inherited = False
+    for cand in hierarchy:
+        if cand in override_map and cand not in excluded_set:
+            cat_id = override_map[cand]
+            matched_domain = cand
+            inherited = cand != norm
+            break
+        if cand in DOMAIN_CATEGORY_LOOKUP and cand not in excluded_set:
+            cat_id = DOMAIN_CATEGORY_LOOKUP[cand]["categoryId"]
+            matched_domain = DOMAIN_CATEGORY_LOOKUP[cand]["domain"]
+            inherited = matched_domain != norm
+            break
 
     spec = WEB_CATEGORY_BY_ID[cat_id]
     policy = policies.get(cat_id, "block")

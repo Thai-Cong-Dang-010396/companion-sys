@@ -110,6 +110,8 @@ class DatabaseManager:
                 "category_usage_seconds_json": "TEXT",
                 "active_category": "VARCHAR(40)",
                 "dns_stats_json": "TEXT",
+                "custom_domain_catalog_json": "TEXT",
+                "custom_benchmark_dataset_json": "TEXT",
             },
         }
         with self.engine.begin() as conn:

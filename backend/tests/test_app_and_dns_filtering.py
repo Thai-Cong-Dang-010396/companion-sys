@@ -64,8 +64,10 @@ from ogk_shared.domain_catalog import (  # noqa: E402
     TEST_50_BLOCK_DOMAINS,
     WEB_CATEGORIES_6,
     classify_domain,
+    extract_domain_override_maps,
     match_doh_endpoint,
     match_safesearch,
+    resolve_domain_catalog_entries,
 )
 
 
@@ -432,6 +434,115 @@ class TestDomainCatalogAndSafety(unittest.TestCase):
         self.assertFalse(ev_edu["blocked"])
         self.assertTrue(ev_edu["protectedException"])
 
+    def test_domain_catalog_crud_overrides_and_top_category_toggles(self) -> None:
+        overrides = [
+            {"domain": "mynewgame.example.net", "categoryId": "games", "note": "Game mới thêm"},
+            {"domain": "youtube.com", "categoryId": "social", "note": "Chuyển sang MXH"},
+            {"domain": "vnexpress.net", "categoryId": "entertainment", "deleted": True},
+        ]
+        entries = resolve_domain_catalog_entries(overrides)
+        self.assertEqual(entries[0]["domain"], "mynewgame.example.net")
+        self.assertEqual(entries[0]["source"], "custom")
+        by_dom = {row["domain"]: row for row in entries}
+        self.assertEqual(by_dom["youtube.com"]["categoryId"], "social")
+        self.assertEqual(by_dom["youtube.com"]["source"], "edited")
+        self.assertNotIn("vnexpress.net", by_dom)
+
+        cat_overrides, excluded = extract_domain_override_maps(overrides)
+
+        # Custom domain + subdomain inherit top-level category block/allow toggle
+        ev_blk = classify_domain(
+            "cdn.mynewgame.example.net",
+            category_policies={"games": "block"},
+            age_tier="9-11",
+            domain_category_overrides=cat_overrides,
+            excluded_catalog_domains=excluded,
+        )
+        self.assertTrue(ev_blk["blocked"])
+        self.assertEqual(ev_blk["categoryId"], "games")
+        self.assertTrue(ev_blk["subdomainInherited"])
+
+        ev_allow = classify_domain(
+            "cdn.mynewgame.example.net",
+            category_policies={"games": "allow"},
+            age_tier="9-11",
+            domain_category_overrides=cat_overrides,
+            excluded_catalog_domains=excluded,
+        )
+        self.assertFalse(ev_allow["blocked"])
+        self.assertEqual(ev_allow["categoryId"], "games")
+
+        # Reassigned built-in domain follows new category policy
+        ev_reassigned = classify_domain(
+            "m.youtube.com",
+            category_policies={"social": "block", "entertainment": "allow"},
+            age_tier="9-11",
+            domain_category_overrides=cat_overrides,
+            excluded_catalog_domains=excluded,
+        )
+        self.assertTrue(ev_reassigned["blocked"])
+        self.assertEqual(ev_reassigned["categoryId"], "social")
+
+        # Deleted built-in domain falls back to uncategorized
+        ev_deleted = classify_domain(
+            "vnexpress.net",
+            category_policies={"entertainment": "allow", "uncategorized": "block"},
+            age_tier="9-11",
+            domain_category_overrides=cat_overrides,
+            excluded_catalog_domains=excluded,
+        )
+        self.assertTrue(ev_deleted["blocked"])
+        self.assertEqual(ev_deleted["categoryId"], "uncategorized")
+
+    def test_benchmark_accepts_custom_6_group_and_50_20_datasets(self) -> None:
+        overrides = [
+            {"domain": "custom-social.example.org", "categoryId": "social"},
+            {"domain": "custom-study.example.org", "categoryId": "education"},
+        ]
+        cat_overrides, excluded = extract_domain_override_maps(overrides)
+        proxy = LocalDnsProxyServer(
+            policy_provider=lambda: DnsPolicyConfig(
+                age_tier="9-11",
+                safe_search_enabled=True,
+                block_doh=True,
+                category_policies={
+                    "education": "allow",
+                    "entertainment": "allow",
+                    "social": "block",
+                    "games": "block",
+                    "inappropriate": "block",
+                    "uncategorized": "block",
+                },
+                domain_category_overrides=cat_overrides,
+                excluded_catalog_domains=excluded,
+            )
+        )
+        custom_dataset = {
+            "suggestedGroups": {
+                "education": ["custom-study.example.org", "khanacademy.org"],
+                "entertainment_safe": ["cartoonnetwork.com"],
+                "social": ["custom-social.example.org"],
+                "games": ["roblox.com"],
+                "doh": ["dns.google"],
+                "simulated_block": ["casino-promo.example.com"],
+            },
+            "block50Domains": ["custom-social.example.org", "roblox.com", "casino-promo.example.com"],
+            "edu20Domains": ["custom-study.example.org", "khanacademy.org"],
+        }
+        bench = proxy.run_benchmark(custom_dataset=custom_dataset)
+        self.assertEqual(bench["totalBlockTestDomains"], 3)
+        self.assertEqual(bench["blockedCount"], 3)
+        self.assertEqual(bench["totalEduTestDomains"], 2)
+        self.assertEqual(bench["eduFalsePositives"], 0)
+        self.assertTrue(bench["passedBlockThreshold95"])
+        self.assertTrue(bench["passedZeroFalsePositives"])
+        suggested = bench["suggestedDataset"]
+        self.assertEqual(suggested["totalDomains"], 7)
+        self.assertTrue(suggested["overallPassed"])
+        groups_by_id = {g["id"]: g for g in suggested["groups"]}
+        self.assertEqual(groups_by_id["education"]["allowedCount"], 2)
+        self.assertEqual(groups_by_id["social"]["blockedCount"], 1)
+
 
 class TestLocalDnsProxyWireProtocol(unittest.IsolatedAsyncioTestCase):
     async def test_loopback_validation_rejects_public_interfaces(self) -> None:
@@ -620,6 +731,8 @@ class TestSystemDnsAndDohEnforcer(unittest.TestCase):
         self.assertEqual(cleaned, ["8.8.8.8", "2001:4860:4860::8888"])
 
         apply_ps = build_windows_apply_dns_script(ipv6_proxy_listening=True)
+        self.assertIn("GetAllNetworkInterfaces", apply_ps)
+        self.assertIn("validate=no", apply_ps)
         self.assertIn("AddressFamily IPv4", apply_ps)
         self.assertIn("AddressFamily IPv6", apply_ps)
         self.assertIn("@('127.0.0.1')", apply_ps)
@@ -780,6 +893,68 @@ class TestSystemDnsAndDohEnforcer(unittest.TestCase):
             ps_path.write_text("dummy", encoding="utf-8")
             with patch.dict(os.environ, {"SystemRoot": str(fake_root), "PATH": ""}, clear=False):
                 self.assertEqual(_resolve_windows_powershell_exe(), str(ps_path))
+
+    def test_run_powershell_uses_encoded_command_and_devnull(self) -> None:
+        import base64
+        import subprocess
+        from unittest.mock import MagicMock, patch
+        from ogk_agent.system_enforcer import _run_powershell
+
+        fake_proc = MagicMock(returncode=0, stdout="ok", stderr="")
+        with patch("ogk_agent.system_enforcer.subprocess.run", return_value=fake_proc) as mock_run:
+            rc, out, err = _run_powershell("Write-Output 'ok'")
+        self.assertEqual((rc, out, err), (0, "ok", ""))
+        args, kwargs = mock_run.call_args
+        cmd = args[0]
+        self.assertIn("-EncodedCommand", cmd)
+        encoded_val = cmd[cmd.index("-EncodedCommand") + 1]
+        self.assertEqual(base64.b64decode(encoded_val).decode("utf-16le"), "Write-Output 'ok'")
+        self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+        self.assertGreaterEqual(float(kwargs.get("timeout", 0)), 45.0)
+
+    def test_tail_warning_error_log_handler_keeps_only_3_latest_warning_or_error(self) -> None:
+        import logging
+        from ogk_agent.log_handler import TailWarningErrorFileHandler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "agent_service.log"
+            # Pre-populate with stale INFO lines + older WARNING lines
+            log_file.write_text(
+                "\n".join(
+                    [
+                        "2026-12-11 10:00:00,000 [INFO] ogk_agent.dns_proxy: boot info",
+                        "2026-12-11 10:01:00,000 [WARNING] ogk_agent.sync: stale warning 1",
+                        "2026-12-11 10:02:00,000 [INFO] httpx: noise",
+                        "2026-12-11 10:03:00,000 [ERROR] ogk_agent.sync: stale error 2",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            handler = TailWarningErrorFileHandler(log_file, max_entries=3)
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+            )
+            test_logger = logging.getLogger("ogk_agent.test_tail_log")
+            test_logger.handlers = [handler]
+            test_logger.setLevel(logging.INFO)
+            test_logger.propagate = False
+
+            test_logger.info("info message must not be written")
+            test_logger.warning("warn A")
+            test_logger.info("another info ignored")
+            test_logger.error("err B")
+            test_logger.warning("warn C")
+
+            content = log_file.read_text(encoding="utf-8")
+            self.assertNotIn("[INFO]", content)
+            self.assertNotIn("stale warning 1", content)
+            self.assertNotIn("stale error 2", content)
+            lines = [ln for ln in content.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 3)
+            self.assertIn("warn A", lines[0])
+            self.assertIn("err B", lines[1])
+            self.assertIn("warn C", lines[2])
 
 
 try:
@@ -1453,6 +1628,31 @@ class TestStrictDeviceLockdown(unittest.TestCase):
                 self.assertEqual(after["access_token"], "")
                 self.assertEqual(after["refresh_token"], "")
                 self.assertEqual(int(after["policy_version"]), 5)
+            finally:
+                store.close()
+
+    def test_set_locked_by_parent_false_clears_schedule_and_quota_locks(self) -> None:
+        from ogk_agent.local_store import AgentLocalStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AgentLocalStore(Path(tmp) / "agent_unlock.db")
+            try:
+                policy = store.get_policy()
+                # Force every 30-min slot across 7x48 to disallowed so schedule_disallowed is True
+                policy.scheduleMatrix = [[False for _ in range(48)] for _ in range(7)]
+                policy.lockedByParent = True
+                store.save_policy(policy, signature_valid=True)
+
+                state_before = store.get_state_row()
+                self.assertEqual(int(state_before["locked_by_parent"]), 1)
+                self.assertEqual(int(state_before["schedule_locked"]), 1)
+
+                store.set_locked_by_parent(False)
+                state_after = store.get_state_row()
+                self.assertEqual(int(state_after["locked_by_parent"]), 0)
+                self.assertEqual(int(state_after["schedule_locked"]), 0)
+                self.assertEqual(int(state_after["quota_locked"]), 0)
+                self.assertTrue(store.get_policy().limitPausedToday)
             finally:
                 store.close()
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import logging
@@ -77,46 +78,145 @@ def sanitize_dns_servers(servers: list[Any] | tuple[Any, ...] | None) -> list[st
 
 
 def build_windows_apply_dns_script(*, ipv6_proxy_listening: bool = False) -> str:
-    """Builds the PowerShell script that backs up IPv4+IPv6 DNS and routes active adapters through local proxy."""
-    ipv6_action = (
+    """
+    Builds the PowerShell script that backs up IPv4+IPv6 DNS and routes active adapters
+    through the local proxy. Uses fast .NET NetworkInterface + netsh (validate=no) first
+    to avoid slow WMI/CIM startup timeouts, falling back to NetTCPIP cmdlets when needed.
+    """
+    ipv6_fallback_action = (
         "Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @('::1') -ErrorAction Stop"
         if ipv6_proxy_listening
         else "Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @('::1') -ErrorAction SilentlyContinue"
     )
+    ipv6_fast_fallback = (
+        "Set-DnsClientServerAddress -InterfaceIndex $ifIdx -ServerAddresses @('::1') -ErrorAction Stop"
+        if ipv6_proxy_listening
+        else "Set-DnsClientServerAddress -InterfaceIndex $ifIdx -ServerAddresses @('::1') -ErrorAction SilentlyContinue"
+    )
     return f"""
 $ErrorActionPreference = 'Continue'
-$adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback|Pseudo|Teredo|6to4|ISATAP' }})
-if ($adapters.Count -eq 0) {{
-    $adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }})
-}}
+$netshExe = Join-Path $env:SystemRoot 'System32\\netsh.exe'
 $backup = @()
 $updated = @()
-foreach ($ad in $adapters) {{
-    $cfg4 = Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-    $cfg6 = Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue
-    $ipv4List = @($cfg4.ServerAddresses) | Where-Object {{ $_ -and $_ -ne '127.0.0.1' }}
-    $ipv6List = @($cfg6.ServerAddresses) | Where-Object {{ $_ -and $_ -ne '::1' }}
-    $backup += @{{
-        ifIndex = [int]$ad.ifIndex
-        name = [string]$ad.Name
-        servers = @($ipv4List)
-        ipv4Servers = @($ipv4List)
-        ipv6Servers = @($ipv6List)
-    }}
-    $v4Ok = $false
-    try {{
-        Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @('127.0.0.1') -ErrorAction Stop
-        $v4Ok = $true
-    }} catch {{
+
+$nis = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {{
+    $_.OperationalStatus -eq 'Up' -and
+    $_.NetworkInterfaceType -ne 'Loopback' -and
+    $_.NetworkInterfaceType -ne 'Tunnel' -and
+    $_.Description -notmatch 'Loopback|Pseudo|Teredo|6to4|ISATAP'
+}})
+
+if ($nis.Count -gt 0) {{
+    foreach ($ni in $nis) {{
+        $ifIdx = 0
+        $ipProps = $null
+        try {{
+            $ipProps = $ni.GetIPProperties()
+            try {{
+                $ifIdx = [int]$ipProps.GetIPv4Properties().Index
+            }} catch {{
+                try {{
+                    $ifIdx = [int]$ipProps.GetIPv6Properties().Index
+                }} catch {{
+                    $ifIdx = 0
+                }}
+            }}
+        }} catch {{
+            continue
+        }}
+        if ($ifIdx -le 0) {{ continue }}
+
+        $ipv4List = @()
+        $ipv6List = @()
+        if ($ipProps -and $ipProps.DnsAddresses) {{
+            foreach ($addr in $ipProps.DnsAddresses) {{
+                $ipStr = ($addr.IPAddressToString -split '%')[0]
+                if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {{
+                    if ($ipStr -and $ipStr -ne '127.0.0.1') {{ $ipv4List += $ipStr }}
+                }} elseif ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {{
+                    if ($ipStr -and $ipStr -ne '::1') {{ $ipv6List += $ipStr }}
+                }}
+            }}
+        }}
+
+        $backup += @{{
+            ifIndex = $ifIdx
+            name = [string]$ni.Name
+            servers = @($ipv4List)
+            ipv4Servers = @($ipv4List)
+            ipv6Servers = @($ipv6List)
+        }}
+
         $v4Ok = $false
+        if (Test-Path $netshExe) {{
+            try {{
+                & $netshExe interface ipv4 set dnsservers name="$($ni.Name)" source=static address=127.0.0.1 validate=no | Out-Null
+                if ($LASTEXITCODE -eq 0) {{ $v4Ok = $true }}
+            }} catch {{
+                $v4Ok = $false
+            }}
+        }}
+        if (-not $v4Ok) {{
+            try {{
+                Set-DnsClientServerAddress -InterfaceIndex $ifIdx -ServerAddresses @('127.0.0.1') -ErrorAction Stop
+                $v4Ok = $true
+            }} catch {{
+                $v4Ok = $false
+            }}
+        }}
+
+        $v6Ok = $false
+        if (Test-Path $netshExe) {{
+            try {{
+                & $netshExe interface ipv6 set dnsservers name="$($ni.Name)" source=static address=::1 validate=no | Out-Null
+                if ($LASTEXITCODE -eq 0) {{ $v6Ok = $true }}
+            }} catch {{
+                $v6Ok = $false
+            }}
+        }}
+        if (-not $v6Ok) {{
+            try {{
+                {ipv6_fast_fallback}
+            }} catch {{}}
+        }}
+
+        if ($v4Ok) {{
+            $updated += [string]$ni.Name
+        }}
     }}
-    try {{
-        {ipv6_action}
-    }} catch {{}}
-    if ($v4Ok) {{
-        $updated += [string]$ad.Name
+}} else {{
+    $adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback|Pseudo|Teredo|6to4|ISATAP' }})
+    if ($adapters.Count -eq 0) {{
+        $adapters = @(Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }})
+    }}
+    foreach ($ad in $adapters) {{
+        $cfg4 = Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        $cfg6 = Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue
+        $ipv4List = @($cfg4.ServerAddresses) | Where-Object {{ $_ -and $_ -ne '127.0.0.1' }}
+        $ipv6List = @($cfg6.ServerAddresses) | Where-Object {{ $_ -and $_ -ne '::1' }}
+        $backup += @{{
+            ifIndex = [int]$ad.ifIndex
+            name = [string]$ad.Name
+            servers = @($ipv4List)
+            ipv4Servers = @($ipv4List)
+            ipv6Servers = @($ipv6List)
+        }}
+        $v4Ok = $false
+        try {{
+            Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @('127.0.0.1') -ErrorAction Stop
+            $v4Ok = $true
+        }} catch {{
+            $v4Ok = $false
+        }}
+        try {{
+            {ipv6_fallback_action}
+        }} catch {{}}
+        if ($v4Ok) {{
+            $updated += [string]$ad.Name
+        }}
     }}
 }}
+
 ipconfig /flushdns | Out-Null
 @{{ backup = $backup; updated = $updated }} | ConvertTo-Json -Depth 5
 """.strip()
@@ -217,9 +317,14 @@ def _resolve_windows_ipconfig_exe() -> str:
     return shutil.which("ipconfig.exe") or shutil.which("ipconfig") or "ipconfig"
 
 
-def _run_powershell(script: str, timeout: float = 15.0) -> tuple[int, str, str]:
+def _encode_powershell_command(script: str) -> str:
+    return base64.b64encode(script.encode("utf-16le")).decode("ascii")
+
+
+def _run_powershell(script: str, timeout: float = 45.0) -> tuple[int, str, str]:
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     ps_exe = _resolve_windows_powershell_exe()
+    encoded = _encode_powershell_command(script)
     proc = subprocess.run(
         [
             ps_exe,
@@ -227,9 +332,10 @@ def _run_powershell(script: str, timeout: float = 15.0) -> tuple[int, str, str]:
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-Command",
-            script,
+            "-EncodedCommand",
+            encoded,
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -427,17 +533,19 @@ class SystemDnsAndDohEnforcer:
             status.backupPresent = backup_file.exists()
         except Exception as exc:
             status.lastError = f"Lỗi cấu hình DNS Windows: {exc}"
-            return
 
-        # Disable browser DoH bypass on Chrome, Edge, Brave, Chromium & Firefox via HKLM Policies
+        # Disable browser DoH bypass on Chrome, Edge, Brave, Chromium, CocCoc, Opera, Vivaldi & Firefox via HKLM Policies
         try:
             rc_doh, _, err_doh = _run_powershell(build_windows_disable_doh_script())
             if rc_doh == 0:
                 status.dohBrowserPolicyEnforced = True
-            else:
+            elif not status.lastError:
                 status.lastError = err_doh or None
         except Exception as exc:
-            status.lastError = f"Đã bật DNS 127.0.0.1 nhưng chưa ghi được policy tắt DoH trình duyệt: {exc}"
+            if not status.lastError:
+                status.lastError = (
+                    f"Chưa ghi được policy tắt DoH trình duyệt: {exc}"
+                )
 
     def _restore_windows(self) -> None:
         backup_file = _backup_path(self.data_dir)

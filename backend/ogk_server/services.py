@@ -37,9 +37,15 @@ from ogk_shared.binary_hash import (
 from ogk_shared.crypto_utils import sign_policy_payload
 from ogk_shared.domain_catalog import (
     LEGACY_WEB_CATEGORY_MAP,
+    SUGGESTED_BENCHMARK_GROUPS,
+    TEST_20_EDU_DOMAINS,
+    TEST_50_BLOCK_DOMAINS,
     WEB_CATEGORIES_6,
+    WEB_CATEGORY_BY_ID,
     classify_domain,
     get_default_web_categories_for_age,
+    normalize_domain,
+    resolve_domain_catalog_entries,
 )
 from ogk_shared.safety_policy import get_default_safety_exceptions
 from ogk_shared.schemas import (
@@ -49,12 +55,14 @@ from ogk_shared.schemas import (
     AuditLogEntrySchema,
     BatchSyncRequest,
     BatchSyncResponse,
+    BenchmarkDatasetConfigSchema,
     CategoryBudgetRuleSchema,
     CategoryDistributionItemSchema,
     ChildRequestSchema,
     DeviceSummaryInfoSchema,
     DiscoveredAppSchema,
     DnsProxyStatsSchema,
+    DomainCatalogRuleOverrideSchema,
     OgkStateSnapshotSchema,
     ParentReportSummarySchema,
     PolicyBundleSchema,
@@ -69,6 +77,7 @@ from ogk_shared.schemas import (
     WipeChildDataResponse,
     default_category_budgets,
     default_schedule_matrix,
+    is_schedule_slot_allowed,
     normalize_schedule_matrix,
     utc_iso,
     utc_now,
@@ -1055,6 +1064,118 @@ def load_schedule_matrix(device: Device) -> list[list[bool]]:
         return default_schedule_matrix(True)
 
 
+def load_domain_catalog_overrides(
+    device: Device | None,
+) -> list[DomainCatalogRuleOverrideSchema]:
+    if device is None:
+        return []
+    raw = getattr(device, "custom_domain_catalog_json", None)
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    dedup: dict[str, DomainCatalogRuleOverrideSchema] = {}
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        dom = normalize_domain(str(item.get("domain") or ""))
+        if not dom:
+            continue
+        cat_id = str(item.get("categoryId") or "uncategorized")
+        if cat_id not in WEB_CATEGORY_BY_ID:
+            cat_id = "uncategorized"
+        dedup[dom] = DomainCatalogRuleOverrideSchema(
+            domain=dom,
+            categoryId=cat_id,  # type: ignore[arg-type]
+            note=str(item.get("note") or "")[:300],
+            deleted=bool(item.get("deleted", False)),
+        )
+    return list(dedup.values())
+
+
+def save_domain_catalog_overrides(
+    device: Device, overrides: list[DomainCatalogRuleOverrideSchema]
+) -> None:
+    device.custom_domain_catalog_json = json.dumps(
+        [o.model_dump() for o in overrides], ensure_ascii=False
+    )
+
+
+def default_benchmark_dataset_config() -> BenchmarkDatasetConfigSchema:
+    return BenchmarkDatasetConfigSchema(
+        suggestedGroups={
+            grp["id"]: list(grp["domains"]) for grp in SUGGESTED_BENCHMARK_GROUPS
+        },
+        block50Domains=list(TEST_50_BLOCK_DOMAINS),
+        edu20Domains=list(TEST_20_EDU_DOMAINS),
+    )
+
+
+def _clean_domain_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        dom = normalize_domain(str(item or ""))
+        if not dom or "." not in dom or dom in seen:
+            continue
+        seen.add(dom)
+        out.append(dom)
+    return out
+
+
+def load_benchmark_dataset_config(
+    device: Device | None,
+) -> BenchmarkDatasetConfigSchema:
+    defaults = default_benchmark_dataset_config()
+    if device is None:
+        return defaults
+    raw = getattr(device, "custom_benchmark_dataset_json", None)
+    if not raw:
+        return defaults
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return defaults
+    if not isinstance(parsed, dict):
+        return defaults
+    groups = dict(defaults.suggestedGroups)
+    raw_groups = parsed.get("suggestedGroups")
+    if isinstance(raw_groups, dict):
+        for gid in groups:
+            if gid in raw_groups and isinstance(raw_groups[gid], list):
+                groups[gid] = _clean_domain_list(raw_groups[gid])
+    block50 = (
+        _clean_domain_list(parsed["block50Domains"])
+        if isinstance(parsed.get("block50Domains"), list)
+        else list(defaults.block50Domains)
+    )
+    edu20 = (
+        _clean_domain_list(parsed["edu20Domains"])
+        if isinstance(parsed.get("edu20Domains"), list)
+        else list(defaults.edu20Domains)
+    )
+    return BenchmarkDatasetConfigSchema(
+        suggestedGroups=groups,
+        block50Domains=block50,
+        edu20Domains=edu20,
+    )
+
+
+def save_benchmark_dataset_config(
+    device: Device, config: BenchmarkDatasetConfigSchema | None
+) -> None:
+    if config is None:
+        device.custom_benchmark_dataset_json = None
+    else:
+        device.custom_benchmark_dataset_json = config.model_dump_json()
+
+
 def load_category_budgets(device: Device) -> list[CategoryBudgetRuleSchema]:
     defaults = default_category_budgets()
     raw_budgets = getattr(device, "category_budgets_json", None)
@@ -1175,6 +1296,8 @@ def build_state_snapshot(
     schedule_matrix = load_schedule_matrix(device)
     category_budgets = load_category_budgets(device)
     tasks = serialize_tasks(db, device.id)
+    domain_overrides = load_domain_catalog_overrides(device)
+    benchmark_dataset = load_benchmark_dataset_config(device)
     snapshot = OgkStateSnapshotSchema(
         deviceId=device.id,
         childId=getattr(device, "child_id", None) or "",
@@ -1233,6 +1356,8 @@ def build_state_snapshot(
         categoryBudgets=category_budgets,
         activeCategory=getattr(device, "active_category", None),  # type: ignore[arg-type]
         tasks=tasks,
+        domainCatalogOverrides=domain_overrides,
+        benchmarkDataset=benchmark_dataset,
     )
     raw_dns_stats = getattr(device, "dns_stats_json", None)
     if raw_dns_stats:
@@ -1305,6 +1430,7 @@ def build_policy_bundle(
         gracePeriodSeconds=int(getattr(device, "grace_period_seconds", 60) or 60),
         categoryBudgets=load_category_budgets(device),
         tasks=tasks,
+        domainCatalogOverrides=load_domain_catalog_overrides(device),
         updatedAt=now_iso,
         signatureAlg="HMAC-SHA256",
         signedAt=now_iso,
@@ -1389,8 +1515,21 @@ def apply_remote_command_to_device(
         device.policy_version += 1
     elif cmd_type == "unlock":
         device.locked_by_parent = False
-        if getattr(device, "quota_locked", False) or int(getattr(device, "grace_remaining_seconds", 0) or 0) > 0:
+        _, _, _, today_base = resolve_effective_limits(device)
+        effective_limit = today_base + max(0, int(device.bonus_minutes))
+        quota_exceeded = int(getattr(device, "used_minutes_today", 0) or 0) >= effective_limit
+        schedule_disallowed = not is_schedule_slot_allowed(
+            load_schedule_matrix(device), now.astimezone()
+        )
+        if (
+            getattr(device, "quota_locked", False)
+            or int(getattr(device, "grace_remaining_seconds", 0) or 0) > 0
+            or quota_exceeded
+            or getattr(device, "schedule_locked", False)
+            or schedule_disallowed
+        ):
             device.quota_locked = False
+            device.schedule_locked = False
             device.grace_remaining_seconds = 0
             device.active_warning_level = None
             device.limit_paused_today = True

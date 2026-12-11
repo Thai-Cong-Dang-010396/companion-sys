@@ -74,6 +74,22 @@ ActivityEventType = Literal[
 ]
 WarningLevel = Literal[10, 5, 1, 0]
 TaskRewardStatus = Literal["assigned", "submitted", "approved", "rejected"]
+WebCategoryId = Literal[
+    "education",
+    "entertainment",
+    "social",
+    "games",
+    "inappropriate",
+    "uncategorized",
+]
+BenchmarkGroupId = Literal[
+    "education",
+    "entertainment_safe",
+    "social",
+    "games",
+    "doh",
+    "simulated_block",
+]
 
 
 class ActivityEventSchema(BaseModel):
@@ -105,6 +121,16 @@ def normalize_schedule_matrix(raw: Any) -> list[list[bool]]:
         for slot_idx in range(min(48, len(row))):
             base[day_idx][slot_idx] = bool(row[slot_idx])
     return base
+
+
+def is_schedule_slot_allowed(
+    matrix: list[list[bool]] | None, local_now: datetime | None = None
+) -> bool:
+    current = local_now or utc_now().astimezone()
+    norm = normalize_schedule_matrix(matrix)
+    day_idx = current.weekday()  # 0 = Mon .. 6 = Sun
+    slot_idx = current.hour * 2 + (1 if current.minute >= 30 else 0)
+    return bool(norm[day_idx][slot_idx])
 
 
 class CategoryBudgetRuleSchema(BaseModel):
@@ -255,6 +281,41 @@ class WebCategoryRuleSchema(BaseModel):
     name: str
     policy: WebPolicy
     reason: str | None = None
+
+
+class DomainCatalogRuleOverrideSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    domain: str = Field(..., min_length=1, max_length=255)
+    categoryId: WebCategoryId = "uncategorized"
+    note: str = Field(default="", max_length=300)
+    deleted: bool = False
+
+
+class UpsertDomainCatalogEntryBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    domain: str = Field(..., min_length=1, max_length=255)
+    originalDomain: str | None = Field(default=None, max_length=255)
+    categoryId: WebCategoryId = "uncategorized"
+    note: str = Field(default="", max_length=300)
+
+
+class BenchmarkDatasetConfigSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    suggestedGroups: dict[BenchmarkGroupId, list[str]] = Field(default_factory=dict)
+    block50Domains: list[str] = Field(default_factory=list)
+    edu20Domains: list[str] = Field(default_factory=list)
+
+
+class UpdateBenchmarkDatasetBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    suggestedGroups: dict[BenchmarkGroupId, list[str]] | None = None
+    block50Domains: list[str] | None = None
+    edu20Domains: list[str] | None = None
+    resetToDefault: bool = False
 
 
 class ChildRequestSchema(BaseModel):
@@ -427,6 +488,10 @@ class OgkStateSnapshotSchema(BaseModel):
     tasks: list[TaskRewardSchema] = Field(default_factory=list)
     blockedPopups: list[BlockedProcessPopupSchema] = Field(default_factory=list)
     dnsStats: DnsProxyStatsSchema | None = None
+    domainCatalogOverrides: list[DomainCatalogRuleOverrideSchema] = Field(
+        default_factory=list
+    )
+    benchmarkDataset: BenchmarkDatasetConfigSchema | None = None
 
 
 class AgentAllowedCategorySchema(BaseModel):
@@ -787,6 +852,9 @@ class PolicyBundleSchema(BaseModel):
         default_factory=default_category_budgets
     )
     tasks: list[TaskRewardSchema] = Field(default_factory=list)
+    domainCatalogOverrides: list[DomainCatalogRuleOverrideSchema] = Field(
+        default_factory=list
+    )
     updatedAt: str
     policySignature: str = ""
     signatureAlg: str = "HMAC-SHA256"

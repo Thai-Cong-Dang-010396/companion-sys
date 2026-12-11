@@ -42,6 +42,7 @@ from ogk_shared.schemas import (
     WeeklyUsageDaySchema,
     default_category_budgets,
     default_schedule_matrix,
+    is_schedule_slot_allowed,
     normalize_schedule_matrix,
     utc_iso,
     utc_now,
@@ -121,16 +122,6 @@ def compute_effective_daily_limit(
         base = we if is_weekend else wd
         return max(1, base + max(0, int(policy.bonusMinutes)))
     return max(1, int(policy.dailyLimitMinutes))
-
-
-def is_schedule_slot_allowed(
-    matrix: list[list[bool]] | None, local_now: datetime | None = None
-) -> bool:
-    current = local_now or utc_now().astimezone()
-    norm = normalize_schedule_matrix(matrix)
-    day_idx = current.weekday()  # 0 = Mon .. 6 = Sun
-    slot_idx = current.hour * 2 + (1 if current.minute >= 30 else 0)
-    return bool(norm[day_idx][slot_idx])
 
 
 def compute_warning_level(
@@ -859,11 +850,19 @@ class AgentLocalStore:
             policy = self.get_policy()
             policy.lockedByParent = locked
             next_quota_locked = int(state.get("quota_locked") or 0)
+            next_schedule_locked = int(state.get("schedule_locked") or 0)
             next_grace = int(state.get("grace_remaining_seconds") or 0)
             next_warn = state.get("active_warning_level")
-            if not locked and (next_quota_locked or next_grace > 0):
-                # Parent unlocked a quota-locked device -> pause daily limit for today so it stays unlocked
+            schedule_disallowed = not is_schedule_slot_allowed(policy.scheduleMatrix)
+            if not locked and (
+                next_quota_locked
+                or next_grace > 0
+                or next_schedule_locked
+                or schedule_disallowed
+            ):
+                # Parent unlocked a quota-locked or schedule-locked device -> pause limits for today so it stays unlocked
                 next_quota_locked = 0
+                next_schedule_locked = 0
                 next_grace = 0
                 next_warn = None
                 policy.quotaLocked = False
@@ -871,13 +870,15 @@ class AgentLocalStore:
             self._conn.execute(
                 """
                 UPDATE agent_state
-                SET locked_by_parent = ?, quota_locked = ?, grace_remaining_seconds = ?,
-                    active_warning_level = ?, policy_json = ?, updated_at = ?
+                SET locked_by_parent = ?, quota_locked = ?, schedule_locked = ?,
+                    grace_remaining_seconds = ?, active_warning_level = ?,
+                    policy_json = ?, updated_at = ?
                 WHERE id = 1
                 """,
                 (
                     1 if locked else 0,
                     next_quota_locked,
+                    next_schedule_locked,
                     next_grace,
                     next_warn,
                     policy.model_dump_json(),

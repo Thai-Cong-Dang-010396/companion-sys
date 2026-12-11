@@ -6,6 +6,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AuditLogEntry,
+  BenchmarkDatasetConfig,
   CategoryBudgetInput,
   ChildProfileItem,
   CreateChildProfilePayload,
@@ -15,6 +16,7 @@ import {
   DnsProxyStats,
   DnsTestResult,
   DomainCatalogResponse,
+  DomainCatalogRuleOverride,
   OgkHttpError,
   OgkServerEvent,
   OgkStateSnapshot,
@@ -22,7 +24,9 @@ import {
   ParentDeviceSummary,
   ParentReportSummary,
   UpdateAgeProfilePayload,
+  UpdateBenchmarkDatasetPayload,
   UpdateDeviceProfilePayload,
+  UpsertDomainCatalogEntryPayload,
   useOgkClient,
 } from './client';
 import { ChildAgent } from './components/ChildAgent';
@@ -32,6 +36,7 @@ import { ParentLoginGate } from './components/ParentLoginGate';
 import { ParentPairingModal } from './components/ParentPairingModal';
 import { ParentSecurityModal } from './components/ParentSecurityModal';
 import { TopShell } from './components/TopShell';
+import { DEFAULT_BENCHMARK_DATASET_CONFIG } from './data/domainCatalog';
 import { AGE_PROFILES } from './data/initialData';
 import {
   AgeProfileOption,
@@ -159,6 +164,11 @@ export default function App() {
   );
   const [tasks, setTasks] = useState<TaskRewardItem[]>([]);
   const [dnsStats, setDnsStats] = useState<DnsProxyStats | null>(null);
+  const [domainCatalogOverrides, setDomainCatalogOverrides] = useState<
+    DomainCatalogRuleOverride[]
+  >([]);
+  const [benchmarkDataset, setBenchmarkDataset] =
+    useState<BenchmarkDatasetConfig>(DEFAULT_BENCHMARK_DATASET_CONFIG);
 
   const [parentSyncState, setParentSyncState] = useState<
     'loading' | 'ready' | 'error'
@@ -200,6 +210,8 @@ export default function App() {
     setActiveCategory(null);
     setTasks([]);
     setDnsStats(null);
+    setDomainCatalogOverrides([]);
+    setBenchmarkDataset(DEFAULT_BENCHMARK_DATASET_CONFIG);
     setPolicyVersion(1);
     setPolicySignature(null);
   }, []);
@@ -263,6 +275,12 @@ export default function App() {
     setActiveCategory(snapshot.activeCategory ?? null);
     if (snapshot.tasks) setTasks(snapshot.tasks);
     if (snapshot.dnsStats !== undefined) setDnsStats(snapshot.dnsStats);
+    if (snapshot.domainCatalogOverrides !== undefined) {
+      setDomainCatalogOverrides(snapshot.domainCatalogOverrides ?? []);
+    }
+    if (snapshot.benchmarkDataset) {
+      setBenchmarkDataset(snapshot.benchmarkDataset);
+    }
     if (snapshot.policyVersion !== undefined) setPolicyVersion(snapshot.policyVersion);
     if (snapshot.policySignature !== undefined) {
       setPolicySignature(snapshot.policySignature ?? null);
@@ -901,6 +919,117 @@ export default function App() {
     return client.parent.getDomainCatalog();
   };
 
+  const handleAddDomainCatalogEntry = async (
+    payload: UpsertDomainCatalogEntryPayload
+  ): Promise<boolean> => {
+    setPendingActionKey('catalog-add');
+    try {
+      const snapshot = await client.parent.addDomainCatalogEntry(payload);
+      applySnapshot(snapshot);
+      showActionSuccess(
+        `Đã thêm tên miền ${payload.domain} vào bảng phân loại và đồng bộ luật lọc.`
+      );
+      return true;
+    } catch (err) {
+      if (!handleParentUnauthorized(err)) {
+        showActionError(
+          formatParentApiError(err, 'Không thể thêm tên miền vào bảng phân loại.')
+        );
+      }
+      return false;
+    } finally {
+      setPendingActionKey(null);
+    }
+  };
+
+  const handleUpdateDomainCatalogEntry = async (
+    payload: UpsertDomainCatalogEntryPayload
+  ): Promise<boolean> => {
+    setPendingActionKey(`catalog-edit-${payload.originalDomain ?? payload.domain}`);
+    try {
+      const snapshot = await client.parent.updateDomainCatalogEntry(payload);
+      applySnapshot(snapshot);
+      showActionSuccess(
+        `Đã cập nhật phân loại cho tên miền ${payload.domain} và đồng bộ xuống máy trẻ.`
+      );
+      return true;
+    } catch (err) {
+      if (!handleParentUnauthorized(err)) {
+        showActionError(
+          formatParentApiError(err, 'Không thể cập nhật tên miền trong bảng phân loại.')
+        );
+      }
+      return false;
+    } finally {
+      setPendingActionKey(null);
+    }
+  };
+
+  const handleDeleteDomainCatalogEntry = async (
+    domain: string
+  ): Promise<boolean> => {
+    setPendingActionKey(`catalog-del-${domain}`);
+    try {
+      const snapshot = await client.parent.deleteDomainCatalogEntry(domain);
+      applySnapshot(snapshot);
+      showActionSuccess(`Đã xóa tên miền ${domain} khỏi bảng phân loại.`);
+      return true;
+    } catch (err) {
+      if (!handleParentUnauthorized(err)) {
+        showActionError(
+          formatParentApiError(err, 'Không thể xóa tên miền khỏi bảng phân loại.')
+        );
+      }
+      return false;
+    } finally {
+      setPendingActionKey(null);
+    }
+  };
+
+  const handleResetDomainCatalog = async (): Promise<boolean> => {
+    setPendingActionKey('catalog-reset');
+    try {
+      const snapshot = await client.parent.resetDomainCatalog();
+      applySnapshot(snapshot);
+      showActionSuccess('Đã khôi phục bảng phân loại tên miền 6 nhóm về mặc định.');
+      return true;
+    } catch (err) {
+      if (!handleParentUnauthorized(err)) {
+        showActionError(
+          formatParentApiError(err, 'Không thể khôi phục bảng phân loại tên miền.')
+        );
+      }
+      return false;
+    } finally {
+      setPendingActionKey(null);
+    }
+  };
+
+  const handleUpdateBenchmarkDataset = async (
+    payload: UpdateBenchmarkDatasetPayload
+  ): Promise<boolean> => {
+    setPendingActionKey('benchmark-dataset');
+    try {
+      const snapshot = await client.parent.updateBenchmarkDataset(payload);
+      applySnapshot(snapshot);
+      showActionSuccess(
+        payload.resetToDefault
+          ? 'Đã khôi phục bộ dữ liệu kiểm thử 6 nhóm & 50/20 về mặc định.'
+          : 'Đã lưu bộ dữ liệu kiểm thử lọc web tùy chỉnh.'
+      );
+      return true;
+    } catch (err) {
+      if (!handleParentUnauthorized(err)) {
+        showActionError(
+          formatParentApiError(err, 'Không thể cập nhật bộ dữ liệu kiểm thử.')
+        );
+      }
+      return false;
+    } finally {
+      setPendingActionKey(null);
+    }
+  };
+
   const handleResolveRequest = async (
     id: string,
     decision: 'approved' | 'rejected'
@@ -909,6 +1038,12 @@ export default function App() {
     const prevBonus = bonusMinutes;
     const prevEntertainment = entertainmentRemaining;
     const prevApps = apps;
+    const prevLocked = lockedByParent;
+    const prevQuotaLocked = quotaLocked;
+    const prevScheduleLocked = scheduleLocked;
+    const prevPaused = limitPausedToday;
+    const prevGrace = graceRemainingSeconds;
+    const prevWarn = activeWarningLevel;
 
     const target = requests.find((r) => r.id === id);
     setRequests((prev) =>
@@ -920,11 +1055,44 @@ export default function App() {
         setBonusMinutes((prev) => prev + target.minutesDelta!);
         setEntertainmentRemaining((prev) => prev + target.minutesDelta!);
       } else if (target.type === 'open_app') {
-        setApps((prev) =>
-          prev.map((app) =>
-            app.id === 'app-puzzle' ? { ...app, enabled: true } : app
-          )
-        );
+        const titleLower = (target.title ?? '').toLowerCase();
+        const isDeviceUnlock =
+          titleLower.includes('mở khóa thiết bị') ||
+          titleLower.includes('mo khoa thiet bi') ||
+          titleLower.includes('mở khóa máy') ||
+          titleLower.includes('mo khoa may') ||
+          titleLower.includes('unlock device');
+        const matchesAppOrWeb =
+          apps.some((app) => titleLower.includes(app.name.toLowerCase())) ||
+          webCategories.some((cat) =>
+            titleLower.includes(cat.name.toLowerCase())
+          );
+        if (
+          isDeviceUnlock ||
+          (!matchesAppOrWeb &&
+            (titleLower.includes('mở khóa') ||
+              titleLower.includes('mo khoa') ||
+              titleLower.includes('unlock')))
+        ) {
+          setLockedByParent(false);
+          if (
+            quotaLocked ||
+            graceRemainingSeconds > 0 ||
+            scheduleLocked
+          ) {
+            setQuotaLocked(false);
+            setScheduleLocked(false);
+            setGraceRemainingSeconds(0);
+            setActiveWarningLevel(null);
+            setLimitPausedToday(true);
+          }
+        } else if (!matchesAppOrWeb) {
+          setApps((prev) =>
+            prev.map((app) =>
+              app.id === 'app-puzzle' ? { ...app, enabled: true } : app
+            )
+          );
+        }
       }
     }
 
@@ -944,6 +1112,12 @@ export default function App() {
         setBonusMinutes(prevBonus);
         setEntertainmentRemaining(prevEntertainment);
         setApps(prevApps);
+        setLockedByParent(prevLocked);
+        setQuotaLocked(prevQuotaLocked);
+        setScheduleLocked(prevScheduleLocked);
+        setLimitPausedToday(prevPaused);
+        setGraceRemainingSeconds(prevGrace);
+        setActiveWarningLevel(prevWarn);
         if (!handleParentUnauthorized(err)) {
           showActionError(
             formatParentApiError(err, 'Không thể gửi quyết định duyệt/từ chối.')
@@ -1008,8 +1182,9 @@ export default function App() {
       setLockedByParent(true);
     } else if (type === 'unlock') {
       setLockedByParent(false);
-      if (quotaLocked || graceRemainingSeconds > 0) {
+      if (quotaLocked || graceRemainingSeconds > 0 || scheduleLocked) {
         setQuotaLocked(false);
+        setScheduleLocked(false);
         setGraceRemainingSeconds(0);
         setActiveWarningLevel(null);
         setLimitPausedToday(true);
@@ -1449,6 +1624,13 @@ export default function App() {
               onTestDns={handleTestDns}
               onRunDnsBenchmark={handleRunDnsBenchmark}
               onGetDomainCatalog={handleGetDomainCatalog}
+              domainCatalogOverrides={domainCatalogOverrides}
+              benchmarkDataset={benchmarkDataset}
+              onAddDomainCatalogEntry={handleAddDomainCatalogEntry}
+              onUpdateDomainCatalogEntry={handleUpdateDomainCatalogEntry}
+              onDeleteDomainCatalogEntry={handleDeleteDomainCatalogEntry}
+              onResetDomainCatalog={handleResetDomainCatalog}
+              onUpdateBenchmarkDataset={handleUpdateBenchmarkDataset}
               parentSyncState={parentSyncState}
               parentSyncError={parentSyncError}
               onRetrySync={() => syncParentState()}
