@@ -20,6 +20,7 @@ import type {
   ChildProfileItem,
   CreateChildProfilePayload,
   CreateTaskRewardPayload,
+  DeleteChildProfileResponse,
   DemoSimulateAction,
   DnsBenchmarkResult,
   DnsProxyStats,
@@ -521,6 +522,22 @@ export class ParentHttpClient {
       {
         method: 'PATCH',
         body: payload,
+        signal,
+      }
+    );
+  }
+
+  public async deleteChild(
+    childId: string,
+    signal?: AbortSignal
+  ): Promise<DeleteChildProfileResponse> {
+    if (this.opts.isMockMode()) {
+      return this.opts.mockAdapter.deleteChild(childId);
+    }
+    return this.request<DeleteChildProfileResponse>(
+      `/api/v1/children/${encodeURIComponent(childId)}`,
+      {
+        method: 'DELETE',
         signal,
       }
     );

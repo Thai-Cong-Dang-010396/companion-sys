@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from ogk_server.config import ServerSettings, get_server_settings
 from ogk_server.database import DatabaseManager
 from ogk_server.models import (
+    ActivityEventModel,
     AuditLogModel,
     ChildProfileModel,
     ChildRequestModel,
@@ -135,6 +136,7 @@ from ogk_shared.schemas import (
     CompleteTaskRewardBody,
     CreateChildProfileBody,
     CreateTaskRewardBody,
+    DeleteChildProfileResponse,
     DnsTestRequest,
     DomainCatalogRuleOverrideSchema,
     EnrollmentCodeCreateRequest,
@@ -1294,6 +1296,103 @@ def create_server_app(
                 wait_ack_seconds=1.5,
             )
         return res
+
+    @app.delete(
+        "/api/v1/children/{child_id}",
+        response_model=DeleteChildProfileResponse,
+    )
+    async def delete_child_profile(
+        request: Request,
+        child_id: str,
+        parent: ParentUser = Depends(require_parent),
+        db: Session = Depends(get_db),
+    ) -> DeleteChildProfileResponse:
+        child = get_owned_child_or_404(db, child_id, parent)
+        child_name = child.name
+        devices = (
+            db.query(Device)
+            .filter(
+                Device.parent_id == parent.id,
+                Device.child_id == child.id,
+            )
+            .all()
+        )
+        revoked_device_ids = [
+            d.id for d in devices if not is_device_revoked(db, d.id)
+        ]
+
+        wipe_cmds: list[RemoteCommandModel] = []
+        if devices:
+            _, wipe_cmds = wipe_child_and_devices_data(
+                db,
+                child_id=child.id,
+                devices=devices,
+                actor=parent.username,
+                actor_ip=_client_ip(request),
+            )
+            for dev in devices:
+                db.query(DeviceRefreshToken).filter(
+                    DeviceRefreshToken.device_id == dev.id
+                ).update({"revoked": True}, synchronize_session=False)
+                if not is_device_revoked(db, dev.id):
+                    db.add(
+                        RevokedDeviceModel(
+                            device_id=dev.id,
+                            parent_id=parent.id,
+                            reason="child_profile_deleted",
+                        )
+                    )
+                dev.online = False
+                dev.child_id = None
+        else:
+            db.query(ActivityEventModel).filter(
+                ActivityEventModel.child_id == child.id
+            ).delete(synchronize_session=False)
+
+        db.query(EnrollmentCode).filter(
+            EnrollmentCode.parent_id == parent.id,
+            EnrollmentCode.child_id == child.id,
+        ).delete(synchronize_session=False)
+        db.query(ParentUser).filter(
+            ParentUser.child_id == child.id
+        ).update({"child_id": None}, synchronize_session=False)
+
+        db.delete(child)
+        db.commit()
+
+        for cmd in wipe_cmds:
+            dev = next((d for d in devices if d.id == cmd.device_id), None)
+            await ws_hub.push_command_to_agent(
+                cmd.device_id,
+                {
+                    "id": cmd.id,
+                    "type": "wipe_child_data",
+                    "title": cmd.title,
+                    "message": cmd.message,
+                    "sentAt": cmd.sent_at,
+                    "policyVersion": dev.policy_version if dev else 1,
+                },
+                wait_ack_seconds=0.8,
+            )
+
+        for dev_id in revoked_device_ids:
+            await ws_hub.broadcast_to_parents(
+                dev_id,
+                "agent:status",
+                {
+                    "deviceId": dev_id,
+                    "online": False,
+                    "paired": False,
+                    "revoked": True,
+                },
+            )
+
+        return DeleteChildProfileResponse(
+            ok=True,
+            childId=child_id,
+            childName=child_name,
+            revokedDeviceIds=revoked_device_ids,
+        )
 
     @app.delete("/api/v1/devices/{device_id}")
     async def revoke_and_remove_device(

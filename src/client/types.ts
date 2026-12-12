@@ -149,6 +149,13 @@ export interface UpdateChildProfilePayload {
   ageTier?: AgeTierId;
 }
 
+export interface DeleteChildProfileResponse {
+  ok: boolean;
+  childId: string;
+  childName: string;
+  revokedDeviceIds: string[];
+}
+
 export interface WipeChildDataResponse {
   ok: boolean;
   childId: string;

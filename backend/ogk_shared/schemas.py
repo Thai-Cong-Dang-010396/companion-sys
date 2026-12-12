@@ -417,6 +417,13 @@ class ChildProfileSchema(BaseModel):
     createdAt: str
 
 
+class DeleteChildProfileResponse(BaseModel):
+    ok: bool = True
+    childId: str
+    childName: str
+    revokedDeviceIds: list[str] = Field(default_factory=list)
+
+
 class CreateChildProfileBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     age: int = Field(..., ge=3, le=18)

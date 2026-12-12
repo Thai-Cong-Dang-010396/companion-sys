@@ -51,6 +51,7 @@ import type {
   ChildProfileItem,
   CreateChildProfilePayload,
   CreateTaskRewardPayload,
+  DeleteChildProfileResponse,
   DemoSimulateAction,
   DnsBenchmarkResult,
   DnsProxyStats,
@@ -959,6 +960,49 @@ export class OgkMockAdapter {
       throw new Error('Không tìm thấy hồ sơ trẻ.');
     }
     return structuredClone(target);
+  }
+
+  public async deleteChild(
+    childId: string
+  ): Promise<DeleteChildProfileResponse> {
+    const target = this.mockChildren.find((c) => c.id === childId);
+    if (!target) {
+      throw new Error('Không tìm thấy hồ sơ trẻ.');
+    }
+    const revokedIds = this.mockDevices
+      .filter((d) => d.childId === childId)
+      .map((d) => d.deviceId);
+    this.mockChildren = this.mockChildren.filter((c) => c.id !== childId);
+    this.mockDevices = this.mockDevices.filter((d) => d.childId !== childId);
+    if (revokedIds.includes(this.state.deviceId ?? '')) {
+      const nextDev = this.mockDevices[0];
+      if (nextDev) {
+        this.state.deviceId = nextDev.deviceId;
+        this.state.childId = nextDev.childId;
+        if (this.state.deviceInfo) {
+          this.state.deviceInfo = {
+            ...this.state.deviceInfo,
+            childName: nextDev.childName,
+            childAge: nextDev.childAge,
+            deviceName: nextDev.deviceName,
+          };
+        }
+      }
+    }
+    this.pushAuditLog(
+      'Phụ huynh',
+      'child_profile_deleted',
+      `Đã xóa hồ sơ Bé ${target.name} (${target.age} tuổi)${revokedIds.length ? ` và gỡ ${revokedIds.length} thiết bị` : ''}.`,
+      { childId, revokedDeviceIds: revokedIds },
+      { childId, name: target.name, age: target.age },
+      null
+    );
+    return {
+      ok: true,
+      childId,
+      childName: target.name,
+      revokedDeviceIds: revokedIds,
+    };
   }
 
   public async revokeDevice(

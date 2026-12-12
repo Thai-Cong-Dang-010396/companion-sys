@@ -1546,6 +1546,58 @@ export default function App() {
     }
   };
 
+  const handleDeleteChild = async (childId: string): Promise<boolean> => {
+    const targetChild = childrenList.find((c) => c.id === childId);
+    setPendingActionKey(`delete-child-${childId}`);
+    try {
+      const res = await client.parent.deleteChild(childId);
+      const revokedSet = new Set(res.revokedDeviceIds ?? []);
+      const nextChildren = childrenList.filter((c) => c.id !== childId);
+      const nextDevices = parentDevices.filter(
+        (d) => d.childId !== childId && !revokedSet.has(d.deviceId)
+      );
+      setChildrenList(nextChildren);
+      setParentDevices(nextDevices);
+
+      let nextChildId = selectedChildIdRef.current;
+      if (!nextChildren.some((c) => c.id === nextChildId)) {
+        nextChildId = nextChildren[0]?.id ?? '';
+        selectedChildIdRef.current = nextChildId;
+        setSelectedChildId(nextChildId);
+      }
+
+      if (
+        !nextDevices.some((d) => d.deviceId === config.deviceId)
+      ) {
+        const nextDeviceForChild =
+          nextDevices.find((d) => d.childId === nextChildId) ?? nextDevices[0];
+        const nextDevId = nextDeviceForChild?.deviceId ?? '';
+        updateConfig({ deviceId: nextDevId });
+        if (!nextDevId) {
+          clearParentData();
+        }
+      }
+
+      showActionSuccess(
+        `Đã xóa hồ sơ Bé ${res.childName || targetChild?.name || ''}${
+          revokedSet.size > 0
+            ? ` và gỡ ${revokedSet.size} thiết bị đi kèm`
+            : ''
+        }.`
+      );
+      return true;
+    } catch (err) {
+      if (!handleParentUnauthorized(err)) {
+        showActionError(
+          formatParentApiError(err, 'Không thể xóa hồ sơ trẻ.')
+        );
+      }
+      return false;
+    } finally {
+      setPendingActionKey(null);
+    }
+  };
+
   const handleRevokeDevice = async (deviceId: string): Promise<void> => {
     setPendingActionKey(`revoke-${deviceId}`);
     try {
@@ -1712,6 +1764,7 @@ export default function App() {
               onSelectDevice={handleSelectDevice}
               onSelectChild={handleSelectChild}
               onCreateChild={handleCreateChild}
+              onDeleteChild={handleDeleteChild}
               onRevokeDevice={handleRevokeDevice}
               onWipeChildData={handleWipeChildData}
               onOpenPairingModal={() => setIsPairingModalOpen(true)}

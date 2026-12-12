@@ -215,6 +215,7 @@ interface ParentAppProps {
   onSelectDevice: (deviceId: string) => void;
   onSelectChild: (childId: string) => void;
   onCreateChild: (payload: CreateChildProfilePayload) => Promise<boolean> | void;
+  onDeleteChild?: (childId: string) => Promise<boolean> | void;
   onRevokeDevice: (deviceId: string) => Promise<void> | void;
   onWipeChildData: (childId?: string) => Promise<void> | void;
   onOpenPairingModal: () => void;
@@ -408,6 +409,7 @@ export function ParentApp({
   onSelectDevice,
   onSelectChild,
   onCreateChild,
+  onDeleteChild,
   onRevokeDevice,
   onWipeChildData,
   onOpenPairingModal,
@@ -421,6 +423,7 @@ export function ParentApp({
   const [showAddChildForm, setShowAddChildForm] = useState<boolean>(false);
   const [newChildName, setNewChildName] = useState<string>('');
   const [newChildAge, setNewChildAge] = useState<string>('10');
+  const [confirmDeleteChildId, setConfirmDeleteChildId] = useState<string | null>(null);
   const [confirmRevokeDeviceId, setConfirmRevokeDeviceId] = useState<string | null>(null);
   const [confirmWipeData, setConfirmWipeData] = useState<boolean>(false);
   const [showPrivacyModal, setShowPrivacyModal] = useState<boolean>(false);
@@ -1329,26 +1332,100 @@ export function ParentApp({
               </label>
               <button
                 type="button"
-                onClick={() => setShowAddChildForm((v) => !v)}
+                onClick={() => {
+                  setConfirmDeleteChildId(null);
+                  setShowAddChildForm((v) => !v);
+                }}
                 className="text-[11.5px] font-semibold text-[#0F766E] hover:underline cursor-pointer"
               >
                 {showAddChildForm ? 'Đóng' : '+ Thêm bé'}
               </button>
             </div>
-            {childrenList.length > 0 && (
-              <select
-                id="parent-child-selector"
-                value={selectedChildId || childrenList[0]?.id || ''}
-                onChange={(e) => onSelectChild(e.target.value)}
-                className="w-full rounded-xl border border-[#99F6E4] bg-white px-2.5 py-1.5 text-[12px] font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
-              >
-                {childrenList.map((child) => (
-                  <option key={child.id} value={child.id}>
-                    Bé {child.name} ({child.age} tuổi) · {child.deviceCount} máy
-                  </option>
-                ))}
-              </select>
-            )}
+            {childrenList.length > 0 && (() => {
+              const activeDropdownChild =
+                childrenList.find((c) => c.id === selectedChildId) ?? childrenList[0];
+              return (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      id="parent-child-selector"
+                      value={activeDropdownChild?.id || ''}
+                      onChange={(e) => {
+                        setConfirmDeleteChildId(null);
+                        onSelectChild(e.target.value);
+                      }}
+                      className="flex-1 min-w-0 rounded-xl border border-[#99F6E4] bg-white px-2.5 py-1.5 text-[12px] font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
+                    >
+                      {childrenList.map((child) => (
+                        <option key={child.id} value={child.id}>
+                          Bé {child.name} ({child.age} tuổi) · {child.deviceCount} máy
+                        </option>
+                      ))}
+                    </select>
+                    {onDeleteChild && activeDropdownChild && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmDeleteChildId((prev) =>
+                            prev === activeDropdownChild.id ? null : activeDropdownChild.id
+                          )
+                        }
+                        title={`Xóa hồ sơ Bé ${activeDropdownChild.name}`}
+                        aria-label={`Xóa hồ sơ Bé ${activeDropdownChild.name}`}
+                        className="w-8 h-8 rounded-xl border border-[#FECDD3] bg-white hover:bg-[#FFF1F2] text-[#BE123C] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  {onDeleteChild &&
+                    activeDropdownChild &&
+                    confirmDeleteChildId === activeDropdownChild.id && (
+                      <div className="rounded-xl bg-[#FFF1F2] border border-[#FECDD3] p-2 space-y-1.5">
+                        <div className="text-[11px] font-medium text-[#881337] leading-snug">
+                          Xóa hồ sơ{' '}
+                          <strong className="font-semibold">
+                            Bé {activeDropdownChild.name} ({activeDropdownChild.age} tuổi)
+                          </strong>
+                          ?
+                          {activeDropdownChild.deviceCount > 0 && (
+                            <span>
+                              {' '}
+                              {activeDropdownChild.deviceCount} thiết bị đang ghép đôi của bé sẽ bị gỡ &amp; xóa dữ liệu.
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={
+                              pendingActionKey === `delete-child-${activeDropdownChild.id}`
+                            }
+                            onClick={async () => {
+                              const ok = await onDeleteChild(activeDropdownChild.id);
+                              if (ok !== false) {
+                                setConfirmDeleteChildId(null);
+                              }
+                            }}
+                            className="flex-1 py-1 rounded-lg bg-[#E11D48] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            {pendingActionKey === `delete-child-${activeDropdownChild.id}`
+                              ? 'Đang xóa...'
+                              : 'Xác nhận xóa'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteChildId(null)}
+                            className="px-2.5 py-1 rounded-lg bg-white border border-[#CBD5E1] text-[11px] font-semibold text-[#475569] cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                </div>
+              );
+            })()}
             {showAddChildForm && (
               <form
                 onSubmit={async (e) => {

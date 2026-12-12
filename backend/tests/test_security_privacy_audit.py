@@ -608,6 +608,27 @@ class SecurityPrivacyIntegrationTests(unittest.TestCase):
                     ).status_code,
                     401,
                 )
+
+                # Anti-IDOR: second parent cannot delete first parent's child profile
+                self.assertIn(
+                    client.delete(
+                        f"/api/v1/children/{child_b_id}", headers=p2_headers
+                    ).status_code,
+                    (403, 404),
+                )
+
+                # Owner parent can delete child profile from the list
+                del_child_resp = client.delete(
+                    f"/api/v1/children/{child_b_id}", headers=p1_headers
+                )
+                self.assertEqual(del_child_resp.status_code, 200)
+                self.assertTrue(del_child_resp.json()["ok"])
+                remaining_children = client.get(
+                    "/api/v1/children", headers=p1_headers
+                ).json()
+                self.assertFalse(
+                    any(c["id"] == child_b_id for c in remaining_children)
+                )
         finally:
             tmpdir.cleanup()
 
