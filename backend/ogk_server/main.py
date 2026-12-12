@@ -1010,6 +1010,9 @@ def create_server_app(
             device.device_fingerprint = fp_marker
             device.device_fingerprint_hash = fp_hash
             device.child_id = child_obj.id
+            device.child_name = child_obj.name
+            device.child_age = child_obj.age
+            device.age_tier = child_obj.age_tier or device.age_tier
             device.device_name = body.deviceName or device.device_name
             device.online = True
             device.last_seen_at = now
@@ -1571,17 +1574,31 @@ def create_server_app(
         device = get_owned_device_or_404(db, device_id, parent)
 
         canonical_id = LEGACY_WEB_CATEGORY_MAP.get(category_id, category_id)
-        cat = (
+        defaults = get_default_web_categories_for_age(device.age_tier)
+        spec = next((d for d in defaults if d["id"] == canonical_id), None)
+
+        all_rows = (
             db.query(DeviceWebCategory)
-            .filter(
-                DeviceWebCategory.device_id == device.id,
-                DeviceWebCategory.category_id.in_([category_id, canonical_id]),
-            )
-            .first()
+            .filter(DeviceWebCategory.device_id == device.id)
+            .order_by(DeviceWebCategory.pk.asc())
+            .all()
         )
+        matching_rows = [
+            row
+            for row in all_rows
+            if LEGACY_WEB_CATEGORY_MAP.get(row.category_id, row.category_id) == canonical_id
+            or row.category_id == category_id
+        ]
+        # Prefer exact canonical row if present, otherwise lowest pk legacy row; delete any duplicates
+        cat = next(
+            (r for r in matching_rows if r.category_id == canonical_id),
+            matching_rows[0] if matching_rows else None,
+        )
+        for dup in matching_rows:
+            if cat is not None and dup.pk != cat.pk:
+                db.delete(dup)
+
         if not cat:
-            defaults = get_default_web_categories_for_age(device.age_tier)
-            spec = next((d for d in defaults if d["id"] == canonical_id), None)
             if not spec:
                 raise HTTPException(status_code=404, detail="Không tìm thấy danh mục web.")
             cat = DeviceWebCategory(
@@ -1592,6 +1609,10 @@ def create_server_app(
             )
             db.add(cat)
             db.flush()
+        else:
+            if spec and cat.category_id != canonical_id:
+                cat.category_id = canonical_id
+                cat.name = str(spec["name"])
 
         if body.policy != WebPolicy.ALLOW and is_protected_web_category(
             cat.category_id, cat.name
@@ -1622,13 +1643,14 @@ def create_server_app(
             old_value=old_web,
             new_value={"policy": cat.policy, "reason": cat.reason},
             details={
-                "categoryId": category_id,
+                "categoryId": canonical_id,
                 "policy": cat.policy,
                 "reason": cat.reason,
                 "policyVersion": device.policy_version,
             },
         )
         db.commit()
+        db.expire(device, ["web_categories"])
         db.refresh(device)
 
         cats_payload = serialize_web_categories(device)
@@ -1754,6 +1776,7 @@ def create_server_app(
             },
         )
         db.commit()
+        db.expire(device, ["web_categories"])
         db.refresh(device)
 
         cats_payload = serialize_web_categories(device)
@@ -1861,34 +1884,36 @@ def create_server_app(
             o.domain: o for o in load_domain_catalog_overrides(device)
         }
         existing_ov = overrides_map.get(clean_domain)
-        already_active = (
-            existing_ov is not None and not existing_ov.deleted
-        ) or (
-            clean_domain in DOMAIN_CATEGORY_LOOKUP
-            and (existing_ov is None or not existing_ov.deleted)
+        built_in_row = DOMAIN_CATEGORY_LOOKUP.get(clean_domain)
+        old_cat = (
+            existing_ov.categoryId
+            if existing_ov is not None and not existing_ov.deleted
+            else (built_in_row["categoryId"] if built_in_row else None)
         )
-        if already_active:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Tên miền này đã có trong bảng phân loại, vui lòng dùng nút Sửa.",
-            )
-
+        cleaned_note = body.note.strip()
+        if not cleaned_note and built_in_row:
+            cleaned_note = str(built_in_row.get("note") or "")
         overrides_map[clean_domain] = DomainCatalogRuleOverrideSchema(
             domain=clean_domain,
             categoryId=body.categoryId,
-            note=body.note.strip(),
+            note=cleaned_note,
             deleted=False,
         )
         cat_label = WEB_CATEGORY_BY_ID[body.categoryId].name
+        action_verb = "Cập nhật" if old_cat is not None else "Thêm"
         return await _commit_domain_catalog_overrides(
             db,
             device,
             list(overrides_map.values()),
             actor=parent.username,
             actor_ip=_client_ip(request),
-            action="domain_catalog_entry_added",
-            summary=f"Thêm tên miền {clean_domain} vào nhóm “{cat_label}”.",
-            old_value=None,
+            action=(
+                "domain_catalog_entry_updated"
+                if old_cat is not None
+                else "domain_catalog_entry_added"
+            ),
+            summary=f"{action_verb} tên miền {clean_domain} vào nhóm “{cat_label}” và áp dụng luật lọc ngay.",
+            old_value={"domain": clean_domain, "categoryId": old_cat} if old_cat else None,
             new_value={"domain": clean_domain, "categoryId": body.categoryId},
         )
 
@@ -2130,7 +2155,7 @@ def create_server_app(
         )
 
     @app.post("/api/v1/devices/{device_id}/dns/test")
-    def test_device_dns_filtering(
+    async def test_device_dns_filtering(
         device_id: str,
         body: DnsTestRequest,
         parent: ParentUser = Depends(require_parent),
@@ -2138,8 +2163,9 @@ def create_server_app(
     ) -> dict[str, Any]:
         device = get_owned_device_or_404(db, device_id, parent)
         qtype_map = {"A": DNS_TYPE_A, "AAAA": DNS_TYPE_AAAA, "CNAME": DNS_TYPE_CNAME}
+        qtype_int = qtype_map.get(body.qtype, DNS_TYPE_A)
         proxy = _build_device_dns_evaluator(device)
-        return proxy.evaluate_domain(body.domain, qtype_map.get(body.qtype, DNS_TYPE_A))
+        return await proxy.resolve_wire_test_query(body.domain, qtype_int)
 
     @app.post("/api/v1/devices/{device_id}/dns/benchmark")
     def benchmark_device_dns_filtering(
@@ -2716,8 +2742,18 @@ def create_server_app(
         allowed_slots = sum(1 for row in norm for cell in row if cell)
         device.schedule_matrix_json = json.dumps(norm)
         now_local = utc_now().astimezone()
+        current_day_idx = now_local.weekday()
         current_slot_idx = now_local.hour * 2 + (1 if now_local.minute >= 30 else 0)
-        device.schedule_locked = (not bool(norm[now_local.weekday()][current_slot_idx])) and (
+        prev_current_allowed = bool(prev_matrix[current_day_idx][current_slot_idx])
+        new_current_allowed = bool(norm[current_day_idx][current_slot_idx])
+        note_lower = (body.note or "").strip().lower()
+        if not new_current_allowed and (
+            prev_current_allowed or "khóa khung" in note_lower
+        ):
+            device.limit_paused_today = False
+            reevaluate_device_quota_lock(device, now_local)
+
+        device.schedule_locked = (not new_current_allowed) and (
             not bool(device.limit_paused_today)
         )
         device.policy_version += 1

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Award,
@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock,
   Eye,
+  FileText,
   Fingerprint,
   Gamepad2,
   Globe,
@@ -39,6 +40,7 @@ import {
 import {
   DEFAULT_BENCHMARK_DATASET_CONFIG,
   DOMAIN_CLASSIFICATION_TABLE,
+  LEGACY_WEB_CATEGORY_MAP,
   SAFESEARCH_PROVIDERS,
   SUGGESTED_BENCHMARK_GROUPS,
   WEB_CATEGORIES_6,
@@ -68,6 +70,7 @@ import {
   WeeklyUsageDay,
 } from '../types';
 import { AppIconTile, RemoteIconTile, RequestIconTile } from './AppIconTile';
+import { PrivacyPolicyModal } from './PrivacyPolicyModal';
 import type {
   AuditLogEntry,
   BenchmarkDatasetConfig,
@@ -420,6 +423,7 @@ export function ParentApp({
   const [newChildAge, setNewChildAge] = useState<string>('10');
   const [confirmRevokeDeviceId, setConfirmRevokeDeviceId] = useState<string | null>(null);
   const [confirmWipeData, setConfirmWipeData] = useState<boolean>(false);
+  const [showPrivacyModal, setShowPrivacyModal] = useState<boolean>(false);
 
   // Modal state for App blocking reason + duration
   const [appBlockTarget, setAppBlockTarget] = useState<AppRule | null>(null);
@@ -547,6 +551,14 @@ export function ParentApp({
         : createDefaultScheduleMatrix(true)
   );
   const [scheduleDirty, setScheduleDirty] = useState<boolean>(false);
+  const [scheduleClockTick, setScheduleClockTick] = useState<number>(0);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setScheduleClockTick((t) => t + 1);
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!scheduleDirty && scheduleMatrix.length === 7) {
@@ -844,6 +856,21 @@ export function ParentApp({
     });
   };
 
+  const webFilterPolicySignature = JSON.stringify({
+    wc: webCategories.map((c) => [
+      LEGACY_WEB_CATEGORY_MAP[c.id] ?? c.id,
+      c.policy,
+    ]),
+    ss: safeSearchEnabled,
+    age: selectedAgeTier,
+    ov: (domainCatalogOverrides ?? []).map((o) => [
+      normalizeDomain(o.domain),
+      o.categoryId,
+      Boolean(o.deleted),
+    ]),
+  });
+  const lastDnsPolicySigRef = useRef<string>(webFilterPolicySignature);
+
   const handleRunDnsTestClick = async (
     overrideDomain?: string,
     overrideType?: 'A' | 'AAAA' | 'CNAME'
@@ -851,16 +878,44 @@ export function ParentApp({
     if (!onTestDns) return;
     const targetDomain = (overrideDomain ?? dnsQueryDomain).trim();
     if (!targetDomain) return;
+    const targetType = overrideType ?? dnsQueryType;
     if (overrideDomain) setDnsQueryDomain(overrideDomain);
     if (overrideType) setDnsQueryType(overrideType);
+    lastDnsPolicySigRef.current = webFilterPolicySignature;
     setDnsTestBusy(true);
     try {
-      const res = await onTestDns(targetDomain, overrideType ?? dnsQueryType);
+      const res = await onTestDns(targetDomain, targetType);
       setDnsTestResult(res);
     } finally {
       setDnsTestBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (!onTestDns || !dnsTestResult) {
+      lastDnsPolicySigRef.current = webFilterPolicySignature;
+      return;
+    }
+    if (lastDnsPolicySigRef.current === webFilterPolicySignature) {
+      return;
+    }
+    lastDnsPolicySigRef.current = webFilterPolicySignature;
+    const qtypeToRun =
+      (dnsTestResult.wireResponse?.qtype as 'A' | 'AAAA' | 'CNAME' | undefined) ??
+      dnsTestResult.qtype ??
+      dnsQueryType;
+    let cancelled = false;
+    onTestDns(dnsTestResult.domain, qtypeToRun)
+      .then((res) => {
+        if (!cancelled) {
+          setDnsTestResult(res);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [webFilterPolicySignature, dnsTestResult, dnsQueryType, onTestDns]);
 
   const handleRunBenchmarkClick = async () => {
     if (!onRunDnsBenchmark || dnsBenchmarkBusy) return;
@@ -1345,119 +1400,142 @@ export function ParentApp({
             )}
           </div>
 
-          {!hasPairedDevice ? (
-            <>
-              <div className="text-[13.5px] font-display font-bold text-[#102A43]">
-                Chưa có thiết bị nào
-              </div>
-              <div className="text-[12px] text-[#64748B] leading-relaxed">
-                Hãy tạo mã 8 ký tự để ghép đôi với OGK-Agent trên máy của trẻ.
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="text-[13.5px] font-display font-bold text-[#102A43]">
-                Bé {deviceInfo.childName} · {deviceInfo.childAge} tuổi
-              </div>
-              <div className="text-[12px] text-[#475569] truncate font-mono-num">
-                {deviceInfo.deviceName} · {activeDeviceId}
-              </div>
-              {policySignature && (
-                <div
-                  title={policySignature}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/90 border border-[#99F6E4] text-[10.5px] font-semibold text-[#0F766E] font-mono-num"
-                >
-                  <ShieldCheck className="w-3 h-3 shrink-0" />
-                  <span>
-                    HMAC-SHA256 v{policyVersion ?? 1}
-                  </span>
-                </div>
-              )}
-              {devices.length > 0 && (
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="parent-device-selector"
-                    className="sr-only"
-                  >
-                    Chọn thiết bị của con
-                  </label>
-                  <select
-                    id="parent-device-selector"
-                    value={activeDeviceId}
-                    onChange={(e) => {
-                      setConfirmRevokeDeviceId(null);
-                      onSelectDevice(e.target.value);
-                    }}
-                    className="w-full rounded-xl border border-[#99F6E4] bg-white px-2.5 py-1.5 text-[12px] font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
-                  >
-                    {devices.map((dev) => {
-                      const statusLabel = dev.online ? 'Online' : 'Offline';
-                      return (
-                        <option key={dev.deviceId} value={dev.deviceId}>
-                          {dev.deviceName} ({dev.deviceId}) · {statusLabel}
-                        </option>
-                      );
-                    })}
-                    {activeDeviceId &&
-                      !devices.some((d) => d.deviceId === activeDeviceId) && (
-                        <option value={activeDeviceId}>
-                          {deviceInfo.deviceName} ({activeDeviceId})
-                        </option>
-                      )}
-                  </select>
+          {(() => {
+            const selectedChildObj =
+              childrenList.find((c) => c.id === selectedChildId) ?? null;
+            const childDevices = selectedChildObj
+              ? devices.filter((d) => d.childId === selectedChildObj.id)
+              : devices;
+            const visibleDevices = selectedChildObj ? childDevices : devices;
+            const showingSelectedChildEmpty =
+              Boolean(selectedChildObj) && childDevices.length === 0;
 
-                  {activeDeviceId && (
-                    confirmRevokeDeviceId === activeDeviceId ? (
-                      <div className="rounded-xl bg-[#FFF1F2] border border-[#FECDD3] p-2 space-y-1.5">
-                        <div className="text-[11px] font-medium text-[#881337]">
-                          Gỡ máy &amp; thu hồi token thiết bị {activeDeviceId}?
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={pendingActionKey === `revoke-${activeDeviceId}`}
-                            onClick={async () => {
-                              setConfirmRevokeDeviceId(null);
-                              await onRevokeDevice(activeDeviceId);
-                            }}
-                            className="flex-1 py-1 rounded-lg bg-[#E11D48] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                          >
-                            Xác nhận gỡ
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmRevokeDeviceId(null)}
-                            className="px-2.5 py-1 rounded-lg bg-white border border-[#CBD5E1] text-[11px] font-semibold text-[#475569] cursor-pointer"
-                          >
-                            Hủy
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmRevokeDeviceId(activeDeviceId)}
-                        className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 hover:bg-[#FFF1F2] border border-[#FECDD3] text-[11.5px] font-semibold text-[#BE123C] cursor-pointer transition-colors"
+            return (
+              <>
+                {!hasPairedDevice || showingSelectedChildEmpty ? (
+                  <>
+                    <div className="text-[13.5px] font-display font-bold text-[#102A43]">
+                      {selectedChildObj
+                        ? `Bé ${selectedChildObj.name} · ${selectedChildObj.age} tuổi`
+                        : 'Chưa có thiết bị nào'}
+                    </div>
+                    <div className="text-[12px] text-[#64748B] leading-relaxed">
+                      {selectedChildObj
+                        ? `Bé ${selectedChildObj.name} chưa có máy nào được ghép đôi. Hãy bấm nút bên dưới để tạo mã 8 ký tự cho máy của bé.`
+                        : 'Hãy tạo mã 8 ký tự để ghép đôi với OGK-Agent trên máy của trẻ.'}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-[13.5px] font-display font-bold text-[#102A43]">
+                      Bé {deviceInfo.childName} · {deviceInfo.childAge} tuổi
+                    </div>
+                    <div className="text-[12px] text-[#475569] truncate font-mono-num">
+                      {deviceInfo.deviceName} · {activeDeviceId}
+                    </div>
+                    {policySignature && (
+                      <div
+                        title={policySignature}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/90 border border-[#99F6E4] text-[10.5px] font-semibold text-[#0F766E] font-mono-num"
                       >
-                        <Trash2 className="w-3 h-3" />
-                        <span>Gỡ &amp; thu hồi thiết bị này</span>
-                      </button>
-                    )
-                  )}
+                        <ShieldCheck className="w-3 h-3 shrink-0" />
+                        <span>
+                          HMAC-SHA256 v{policyVersion ?? 1}
+                        </span>
+                      </div>
+                    )}
+                    {visibleDevices.length > 0 && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="parent-device-selector"
+                          className="sr-only"
+                        >
+                          Chọn thiết bị của con
+                        </label>
+                        <select
+                          id="parent-device-selector"
+                          value={activeDeviceId}
+                          onChange={(e) => {
+                            setConfirmRevokeDeviceId(null);
+                            onSelectDevice(e.target.value);
+                          }}
+                          className="w-full rounded-xl border border-[#99F6E4] bg-white px-2.5 py-1.5 text-[12px] font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
+                        >
+                          {visibleDevices.map((dev) => {
+                            const statusLabel = dev.online ? 'Online' : 'Offline';
+                            return (
+                              <option key={dev.deviceId} value={dev.deviceId}>
+                                {dev.deviceName} ({dev.deviceId}) · {statusLabel}
+                              </option>
+                            );
+                          })}
+                          {activeDeviceId &&
+                            !visibleDevices.some((d) => d.deviceId === activeDeviceId) && (
+                              <option value={activeDeviceId}>
+                                {deviceInfo.deviceName} ({activeDeviceId})
+                              </option>
+                            )}
+                        </select>
+
+                        {activeDeviceId && (
+                          confirmRevokeDeviceId === activeDeviceId ? (
+                            <div className="rounded-xl bg-[#FFF1F2] border border-[#FECDD3] p-2 space-y-1.5">
+                              <div className="text-[11px] font-medium text-[#881337]">
+                                Gỡ máy &amp; thu hồi token thiết bị {activeDeviceId}?
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={pendingActionKey === `revoke-${activeDeviceId}`}
+                                  onClick={async () => {
+                                    setConfirmRevokeDeviceId(null);
+                                    await onRevokeDevice(activeDeviceId);
+                                  }}
+                                  className="flex-1 py-1 rounded-lg bg-[#E11D48] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  Xác nhận gỡ
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRevokeDeviceId(null)}
+                                  className="px-2.5 py-1 rounded-lg bg-white border border-[#CBD5E1] text-[11px] font-semibold text-[#475569] cursor-pointer"
+                                >
+                                  Hủy
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRevokeDeviceId(activeDeviceId)}
+                              className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 hover:bg-[#FFF1F2] border border-[#FECDD3] text-[11.5px] font-semibold text-[#BE123C] cursor-pointer transition-colors"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Gỡ &amp; thu hồi thiết bị này</span>
+                            </button>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    onClick={onOpenPairingModal}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[12.5px] font-semibold transition-colors cursor-pointer shadow-2xs"
+                  >
+                    <Laptop className="w-3.5 h-3.5" />
+                    <span>
+                      {selectedChildObj
+                        ? `Ghép đôi máy cho Bé ${selectedChildObj.name}`
+                        : 'Ghép đôi máy trẻ (Mã 8 ký tự)'}
+                    </span>
+                  </button>
                 </div>
-              )}
-            </>
-          )}
-          <div className="pt-0.5">
-            <button
-              type="button"
-              onClick={onOpenPairingModal}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[12.5px] font-semibold transition-colors cursor-pointer shadow-2xs"
-            >
-              <Laptop className="w-3.5 h-3.5" />
-              <span>Ghép đôi máy trẻ (Mã 8 ký tự)</span>
-            </button>
-          </div>
+              </>
+            );
+          })()}
         </div>
 
         {/* Separated Parent Session / OGK-Server / Mock Exit Card */}
@@ -1489,6 +1567,14 @@ export function ParentApp({
             >
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>Bảo mật &amp; TOTP 2FA</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPrivacyModal(true)}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#102A43] text-[12.5px] font-semibold transition-colors cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5 text-[#0F766E]" />
+              <span>Quyền riêng tư (PRIVACY.md)</span>
             </button>
             <button
               type="button"
@@ -2125,7 +2211,7 @@ export function ParentApp({
                   Ứng dụng &amp; Khung giờ
                 </h2>
                 <p className="text-[14px] text-[#475569] mt-1 max-w-2xl leading-relaxed">
-                  Tự động quét ứng dụng đã cài đặt trên máy trẻ (bỏ qua ứng dụng thuộc hệ điều hành), gắn mác theo 4 nhóm chính{' '}
+                  Tự động quét ứng dụng đã cài đặt trên máy trẻ (bao gồm cả Notepad để kiểm thử, bỏ qua các công cụ hệ điều hành khác), gắn mác theo 4 nhóm chính{' '}
                   <strong className="font-semibold text-[#102A43]">
                     Học tập, Trình duyệt, Giải trí, Game
                   </strong>{' '}
@@ -2542,12 +2628,18 @@ export function ParentApp({
 
             {/* Card: Ma trận lịch tuần 7×48 (bước 30 phút) */}
             {(() => {
+              void scheduleClockTick;
               const now = new Date();
               const jsDay = now.getDay();
               const currentDayIdx = jsDay === 0 ? 6 : jsDay - 1;
               const currentSlotIdx =
                 now.getHours() * 2 + (now.getMinutes() >= 30 ? 1 : 0);
               const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+              const currentSlotHour = String(Math.floor(currentSlotIdx / 2)).padStart(2, '0');
+              const currentSlotMin = currentSlotIdx % 2 === 0 ? '00' : '30';
+              const currentSlotAllowed = Boolean(
+                draftScheduleMatrix[currentDayIdx]?.[currentSlotIdx] ?? true
+              );
 
               const applyPresetDaytime = () => {
                 setScheduleDirty(true);
@@ -2567,8 +2659,13 @@ export function ParentApp({
               };
 
               const toggleCurrentSlotImmediate = async (allowed: boolean) => {
+                const freshNow = new Date();
+                const freshJsDay = freshNow.getDay();
+                const freshDayIdx = freshJsDay === 0 ? 6 : freshJsDay - 1;
+                const freshSlotIdx =
+                  freshNow.getHours() * 2 + (freshNow.getMinutes() >= 30 ? 1 : 0);
                 const next = draftScheduleMatrix.map((row) => [...row]);
-                next[currentDayIdx][currentSlotIdx] = allowed;
+                next[freshDayIdx][freshSlotIdx] = allowed;
                 setDraftScheduleMatrix(next);
                 setScheduleDirty(false);
                 await onUpdateScheduleMatrix(
@@ -2599,9 +2696,22 @@ export function ParentApp({
                         <span className="w-3 h-3 rounded-xs bg-[#FB7185]" />
                         Khóa
                       </span>
-                      <span className="inline-flex items-center gap-1 text-[#102A43]">
-                        <span className="w-3 h-3 rounded-xs ring-2 ring-[#F59E0B] bg-white" />
-                        Ô hiện tại
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#FEF9C3] border border-[#FACC15] text-[#854D0E]">
+                        <span
+                          className={`w-3.5 h-3.5 rounded-xs flex items-center justify-center ring-2 ${
+                            currentSlotAllowed
+                              ? 'bg-[#FACC15] ring-[#0F766E]'
+                              : 'bg-[#BE123C] ring-[#FACC15]'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              currentSlotAllowed ? 'bg-[#065F46]' : 'bg-[#FEF08A]'
+                            }`}
+                          />
+                        </span>
+                        Ô hiện tại ({dayLabels[currentDayIdx]} {currentSlotHour}:{currentSlotMin} ·{' '}
+                        {currentSlotAllowed ? 'Đang mở' : 'Đang khóa'})
                       </span>
                     </div>
                   </div>
@@ -2644,7 +2754,14 @@ export function ParentApp({
                       <div className="grid grid-cols-[36px_repeat(48,minmax(0,1fr))] gap-[2px] text-[10px] text-[#64748B] font-mono-num">
                         <span />
                         {Array.from({ length: 48 }, (_, slot) => (
-                          <span key={`hdr-${slot}`} className="text-center">
+                          <span
+                            key={`hdr-${slot}`}
+                            className={`text-center ${
+                              slot === currentSlotIdx
+                                ? 'font-bold text-[#B45309]'
+                                : ''
+                            }`}
+                          >
                             {slot % 4 === 0 ? String(slot / 2).padStart(2, '0') : ''}
                           </span>
                         ))}
@@ -2654,7 +2771,13 @@ export function ParentApp({
                           key={dayName}
                           className="grid grid-cols-[36px_repeat(48,minmax(0,1fr))] gap-[2px] items-center"
                         >
-                          <span className="text-[11.5px] font-bold text-[#102A43]">
+                          <span
+                            className={`text-[11.5px] font-bold ${
+                              dIdx === currentDayIdx
+                                ? 'text-[#B45309] bg-[#FEF3C7] rounded px-1 py-0.5 text-center'
+                                : 'text-[#102A43]'
+                            }`}
+                          >
                             {dayName}
                           </span>
                           {(draftScheduleMatrix[dIdx] ?? []).map((allowed, sIdx) => {
@@ -2668,10 +2791,10 @@ export function ParentApp({
                                 type="button"
                                 title={`${dayName} ${String(h).padStart(2, '0')}:${m} — ${
                                   allowed ? 'Cho phép' : 'Khóa'
-                                }`}
+                                }${isNowCell ? ' (Ô hiện tại)' : ''}`}
                                 aria-label={`${dayName} ${String(h).padStart(2, '0')}:${m} ${
                                   allowed ? 'Cho phép' : 'Khóa'
-                                }`}
+                                }${isNowCell ? ' Ô hiện tại' : ''}`}
                                 onClick={() => {
                                   setScheduleDirty(true);
                                   setDraftScheduleMatrix((prev) =>
@@ -2684,16 +2807,24 @@ export function ParentApp({
                                     )
                                   );
                                 }}
-                                className={`h-5 rounded-[3px] transition-colors cursor-pointer ${
-                                  allowed
+                                className={`h-5 rounded-[3px] transition-colors cursor-pointer flex items-center justify-center ${
+                                  isNowCell
+                                    ? allowed
+                                      ? 'bg-[#FACC15] hover:bg-[#EAB308] ring-2 ring-[#0F766E] ring-offset-1 scale-110 z-20 relative shadow-sm'
+                                      : 'bg-[#BE123C] hover:bg-[#9F1239] ring-2 ring-[#FACC15] ring-offset-1 scale-110 z-20 relative shadow-sm'
+                                    : allowed
                                     ? 'bg-[#14B8A6] hover:bg-[#0D9488]'
                                     : 'bg-[#FB7185] hover:bg-[#E11D48]'
-                                } ${
-                                  isNowCell
-                                    ? 'ring-2 ring-[#F59E0B] ring-offset-1 z-10'
-                                    : ''
                                 }`}
-                              />
+                              >
+                                {isNowCell && (
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full pointer-events-none ${
+                                      allowed ? 'bg-[#065F46]' : 'bg-[#FEF08A]'
+                                    }`}
+                                  />
+                                )}
+                              </button>
                             );
                           })}
                         </div>
@@ -3077,7 +3208,7 @@ export function ParentApp({
                   <button
                     key={sp.provider}
                     type="button"
-                    onClick={() => handleRunDnsTestClick(sp.sampleHost, 'A')}
+                    onClick={() => handleRunDnsTestClick(sp.sampleHost)}
                     className="min-w-0 text-left rounded-xl border border-[#E2E8F0] hover:border-[#0F766E] bg-[#F8FAFC] hover:bg-[#F0FDFA]/50 p-3 space-y-1 transition-colors cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -3085,7 +3216,7 @@ export function ParentApp({
                         {sp.provider}
                       </span>
                       <span className="text-[10.5px] font-semibold text-[#0F766E] shrink-0">
-                        Bấm để thử
+                        Bấm để thử ({dnsQueryType})
                       </span>
                     </div>
                     <div className="text-[11.5px] font-mono-num text-[#0F766E] break-all">
@@ -3100,10 +3231,14 @@ export function ParentApp({
 
               <div className="rounded-xl bg-[#0F172A] text-[#E2E8F0] px-4 py-2.5 text-[12px] font-mono-num flex flex-wrap items-center justify-between gap-2 min-w-0">
                 <span className="break-all">
-                  $ nslookup www.google.com 127.0.0.1
+                  $ nslookup -type={dnsQueryType} {dnsQueryDomain.trim() || 'www.google.com'} 127.0.0.1
                 </span>
                 <span className="text-[#5EEAD4] break-all">
-                  → forcesafesearch.google.com (216.239.38.120)
+                  {dnsQueryType === 'CNAME'
+                    ? '→ Truy vấn bản ghi định danh CNAME'
+                    : dnsQueryType === 'AAAA'
+                    ? '→ Truy vấn bản ghi IPv6 (AAAA)'
+                    : '→ Truy vấn bản ghi IPv4 (A)'}
                 </span>
               </div>
 
@@ -3120,15 +3255,19 @@ export function ParentApp({
                   <div className="flex gap-2 shrink-0">
                     <select
                       value={dnsQueryType}
-                      onChange={(e) =>
-                        setDnsQueryType(e.target.value as 'A' | 'AAAA' | 'CNAME')
-                      }
+                      onChange={(e) => {
+                        const nextType = e.target.value as 'A' | 'AAAA' | 'CNAME';
+                        setDnsQueryType(nextType);
+                        if (dnsTestResult && onTestDns) {
+                          void handleRunDnsTestClick(dnsTestResult.domain, nextType);
+                        }
+                      }}
                       aria-label="Loại bản ghi DNS"
-                      className="rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[13px] font-mono-num font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                      className="rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[13px] font-mono-num font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
                     >
-                      <option value="A">A</option>
-                      <option value="CNAME">CNAME</option>
-                      <option value="AAAA">AAAA</option>
+                      <option value="A">A (IPv4)</option>
+                      <option value="CNAME">CNAME (Định danh)</option>
+                      <option value="AAAA">AAAA (IPv6)</option>
                     </select>
                     <button
                       type="button"
@@ -3147,7 +3286,7 @@ export function ParentApp({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] min-w-0">
-                  <span className="text-[#64748B] font-medium">Mẫu nhanh:</span>
+                  <span className="text-[#64748B] font-medium">Mẫu nhanh ({dnsQueryType}):</span>
                   {[
                     { domain: 'www.facebook.com', label: 'www.facebook.com (mạng xã hội)' },
                     { domain: 'play.roblox.com', label: 'play.roblox.com (game/sub)' },
@@ -3160,7 +3299,7 @@ export function ParentApp({
                     <button
                       key={sample.domain}
                       type="button"
-                      onClick={() => handleRunDnsTestClick(sample.domain, 'A')}
+                      onClick={() => handleRunDnsTestClick(sample.domain)}
                       className="px-2.5 py-1 rounded-lg bg-white hover:bg-[#F0FDFA] border border-[#CBD5E1] text-[#334155] font-mono-num cursor-pointer max-w-full break-all text-left"
                     >
                       {sample.label}
@@ -3168,58 +3307,83 @@ export function ParentApp({
                   ))}
                 </div>
 
-                {dnsTestResult && (
-                  <div
-                    className={`rounded-xl border p-3.5 space-y-2 text-[12.5px] min-w-0 ${
-                      dnsTestResult.action === 'block'
-                        ? 'bg-[#FFF1F2] border-[#FDA4AF] text-[#881337]'
-                        : dnsTestResult.action === 'safesearch'
-                        ? 'bg-[#EFF6FF] border-[#93C5FD] text-[#1E3A8A]'
-                        : 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2 font-mono-num font-bold min-w-0">
-                        <span className="break-all">{dnsTestResult.domain}</span>
-                        <span className="px-2 py-0.5 rounded bg-white/80 text-[11px]">
-                          RCODE: {dnsTestResult.wireResponse?.rcodeLabel ?? dnsTestResult.rcode}
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-white/80 text-[11px]">
-                          Nhóm: {dnsTestResult.categoryName}
-                        </span>
-                        {dnsTestResult.subdomainInherited && (
-                          <span className="px-2 py-0.5 rounded bg-white/90 text-[11px] break-all">
-                            Kế thừa tên miền con từ {dnsTestResult.matchedRuleDomain}
+                {dnsTestResult && (() => {
+                  const resQtype =
+                    dnsTestResult.wireResponse?.qtype ??
+                    dnsTestResult.qtype ??
+                    dnsQueryType;
+                  const resAnswers = dnsTestResult.wireResponse?.answers ?? [];
+                  const rcodeText =
+                    dnsTestResult.wireResponse?.rcodeLabel ?? dnsTestResult.rcode;
+                  return (
+                    <div
+                      className={`rounded-xl border p-3.5 space-y-2 text-[12.5px] min-w-0 ${
+                        dnsTestResult.action === 'block'
+                          ? 'bg-[#FFF1F2] border-[#FDA4AF] text-[#881337]'
+                          : dnsTestResult.action === 'safesearch'
+                          ? 'bg-[#EFF6FF] border-[#93C5FD] text-[#1E3A8A]'
+                          : 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 font-mono-num font-bold min-w-0">
+                          <span className="break-all">{dnsTestResult.domain}</span>
+                          <span className="px-2 py-0.5 rounded bg-white/90 text-[11px] text-[#0F766E]">
+                            TYPE: {resQtype}
                           </span>
-                        )}
-                        {dnsTestResult.protectedException && (
-                          <span className="px-2 py-0.5 rounded bg-white/90 text-[11px]">
-                            Miễn trừ an toàn
+                          <span className="px-2 py-0.5 rounded bg-white/80 text-[11px]">
+                            RCODE: {rcodeText}
                           </span>
+                          <span className="px-2 py-0.5 rounded bg-white/80 text-[11px]">
+                            Nhóm: {dnsTestResult.categoryName}
+                          </span>
+                          {dnsTestResult.subdomainInherited && (
+                            <span className="px-2 py-0.5 rounded bg-white/90 text-[11px] break-all">
+                              Kế thừa tên miền con từ {dnsTestResult.matchedRuleDomain}
+                            </span>
+                          )}
+                          {dnsTestResult.protectedException && (
+                            <span className="px-2 py-0.5 rounded bg-white/90 text-[11px]">
+                              Miễn trừ an toàn
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-bold uppercase text-[11px] shrink-0">
+                          {dnsTestResult.action === 'block'
+                            ? 'ĐÃ CHẶN'
+                            : dnsTestResult.action === 'safesearch'
+                            ? 'SAFESEARCH CNAME'
+                            : 'CHO PHÉP'}
+                        </span>
+                      </div>
+                      <p className="break-words">{dnsTestResult.reason}</p>
+                      <div className="rounded-lg bg-white/85 border border-black/10 p-2.5 font-mono-num text-[11.5px] space-y-1 overflow-x-auto">
+                        <div className="text-[11px] text-[#475569] border-b border-black/10 pb-1">
+                          Truy vấn: nslookup -type={resQtype} {dnsTestResult.domain} 127.0.0.1 → RCODE: {rcodeText} ({resAnswers.length} bản ghi)
+                        </div>
+                        {resAnswers.length > 0 ? (
+                          resAnswers.map((ans, idx) => (
+                            <div key={`ans-${idx}`} className="break-all">
+                              {ans.name} &nbsp; {ans.ttl} &nbsp; IN &nbsp;{' '}
+                              <span className="px-1 rounded bg-[#0F766E]/10 text-[#0F766E] font-bold">
+                                {ans.type}
+                              </span>{' '}
+                              &nbsp; <strong>{ans.value}</strong>
+                            </div>
+                          ))
+                        ) : (
+                          <div className="text-[11.5px] text-[#475569] italic">
+                            {dnsTestResult.action === 'block'
+                              ? `Không có bản ghi trả về (${rcodeText}): truy vấn loại ${resQtype} bị chặn tại DNS Proxy cục bộ.`
+                              : resQtype === 'CNAME'
+                              ? 'Không có bản ghi CNAME trực tiếp (tên miền gốc thường không dùng CNAME theo chuẩn DNS; hãy thử bản ghi A/AAAA hoặc subdomain dạng www.).'
+                              : `Không có bản ghi ${resQtype} trả về từ máy chủ DNS (RCODE: ${rcodeText}).`}
+                          </div>
                         )}
                       </div>
-                      <span className="font-bold uppercase text-[11px] shrink-0">
-                        {dnsTestResult.action === 'block'
-                          ? 'ĐÃ CHẶN'
-                          : dnsTestResult.action === 'safesearch'
-                          ? 'SAFESEARCH CNAME'
-                          : 'CHO PHÉP'}
-                      </span>
                     </div>
-                    <p className="break-words">{dnsTestResult.reason}</p>
-                    {dnsTestResult.wireResponse &&
-                      dnsTestResult.wireResponse.answers.length > 0 && (
-                        <div className="rounded-lg bg-white/80 border border-black/10 p-2 font-mono-num text-[11.5px] space-y-0.5 overflow-x-auto">
-                          {dnsTestResult.wireResponse.answers.map((ans, idx) => (
-                            <div key={`ans-${idx}`} className="break-all">
-                              {ans.name} &nbsp; {ans.ttl} &nbsp; IN &nbsp; {ans.type} &nbsp;{' '}
-                              <strong>{ans.value}</strong>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               {/* 6-Group Suggested Dataset + 50/20 Benchmark */}
@@ -3725,82 +3889,105 @@ export function ParentApp({
 
                   {showDomainCatalog && (
                     <div className="space-y-3 pt-1">
-                      {onAddDomainCatalogEntry && (
-                        <form
-                          onSubmit={handleAddCatalogSubmit}
-                          className="rounded-xl border border-[#DCE8EB] bg-[#F8FAFC] p-3.5 space-y-2.5"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[12.5px] font-bold text-[#102A43]">
-                              Thêm tên miền mới vào 1 trong 6 nhóm
-                            </span>
-                            <span className="text-[11.5px] text-[#64748B]">
-                              Mặc định phân loại tự động theo đuôi tên miền (VD: <code className="font-mono-num">.edu.vn</code> → Giáo dục, còn lại → Chưa phân loại)
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-1 md:grid-cols-[1.2fr_190px_1fr_auto] gap-2">
-                            <input
-                              type="text"
-                              value={newCatalogDomain}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setNewCatalogDomain(val);
-                                if (!newCatalogCatManuallyPicked) {
-                                  setNewCatalogCategory(
-                                    suggestDefaultWebCategory(val)
-                                  );
-                                }
-                              }}
-                              placeholder="Tên miền (VD: hoclieu.vn, roblox-vn.com)..."
-                              className="min-w-0 rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] font-mono-num text-[#102A43] focus:outline-none focus:border-[#0F766E]"
-                            />
-                            <select
-                              value={newCatalogCategory}
-                              onChange={(e) => {
-                                setNewCatalogCatManuallyPicked(true);
-                                setNewCatalogCategory(
-                                  e.target.value as WebCategoryId
-                                );
-                              }}
-                              aria-label="Chọn 1 trong 6 nhóm phân loại"
-                              className="rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
-                            >
-                              {WEB_CATEGORIES_6.map((spec) => (
-                                <option key={`add-cat-${spec.id}`} value={spec.id}>
-                                  {spec.name}
-                                </option>
-                              ))}
-                            </select>
-                            <input
-                              type="text"
-                              value={newCatalogNote}
-                              onChange={(e) => setNewCatalogNote(e.target.value)}
-                              placeholder="Mô tả ngắn (không bắt buộc)..."
-                              className="min-w-0 rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] text-[#102A43] focus:outline-none focus:border-[#0F766E]"
-                            />
-                            <button
-                              type="submit"
-                              disabled={
-                                pendingActionKey === 'catalog-add' ||
-                                !newCatalogDomain.trim()
-                              }
-                              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[12.5px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
-                            >
-                              {pendingActionKey === 'catalog-add' ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <Plus className="w-3.5 h-3.5" />
-                              )}
-                              <span>Thêm tên miền</span>
-                            </button>
-                          </div>
-                          {catalogFormError && (
-                            <div className="text-[12px] font-medium text-[#BE123C]">
-                              {catalogFormError}
+                      {onAddDomainCatalogEntry && (() => {
+                        const selectedPolicy =
+                          webCategories.find(
+                            (c) =>
+                              (LEGACY_WEB_CATEGORY_MAP[c.id] ?? c.id) ===
+                              newCatalogCategory
+                          )?.policy ?? 'block';
+                        return (
+                          <form
+                            onSubmit={handleAddCatalogSubmit}
+                            className="rounded-xl border border-[#DCE8EB] bg-[#F8FAFC] p-3.5 space-y-2.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[12.5px] font-bold text-[#102A43]">
+                                Thêm hoặc gán tên miền vào 1 trong 6 nhóm
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11.5px] font-semibold ${
+                                  selectedPolicy === 'block'
+                                    ? 'bg-[#FFF1F2] text-[#BE123C] border border-[#FECDD3]'
+                                    : selectedPolicy === 'limit'
+                                    ? 'bg-[#FEF3C7] text-[#B45309] border border-[#FDE68A]'
+                                    : 'bg-[#ECFDF5] text-[#065F46] border border-[#A7F3D0]'
+                                }`}
+                              >
+                                Luật nhóm đang chọn:{' '}
+                                {selectedPolicy === 'block'
+                                  ? 'Đang Chặn (NXDOMAIN)'
+                                  : selectedPolicy === 'limit'
+                                  ? 'Đang Hạn chế'
+                                  : 'Đang Cho phép'}
+                              </span>
                             </div>
-                          )}
-                        </form>
-                      )}
+                            <div className="grid grid-cols-1 md:grid-cols-[1.2fr_190px_1fr_auto] gap-2">
+                              <input
+                                type="text"
+                                value={newCatalogDomain}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setNewCatalogDomain(val);
+                                  setCatalogFormError(null);
+                                  if (!newCatalogCatManuallyPicked) {
+                                    setNewCatalogCategory(
+                                      suggestDefaultWebCategory(val)
+                                    );
+                                  }
+                                }}
+                                placeholder="Tên miền (VD: hoclieu.vn, roblox-vn.com)..."
+                                className="min-w-0 rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] font-mono-num text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                              />
+                              <select
+                                value={newCatalogCategory}
+                                onChange={(e) => {
+                                  setNewCatalogCatManuallyPicked(true);
+                                  setNewCatalogCategory(
+                                    e.target.value as WebCategoryId
+                                  );
+                                  setCatalogFormError(null);
+                                }}
+                                aria-label="Chọn 1 trong 6 nhóm phân loại"
+                                className="rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
+                              >
+                                {WEB_CATEGORIES_6.map((spec) => (
+                                  <option key={`add-cat-${spec.id}`} value={spec.id}>
+                                    {spec.name}
+                                  </option>
+                                ))}
+                              </select>
+                              <input
+                                type="text"
+                                value={newCatalogNote}
+                                onChange={(e) => setNewCatalogNote(e.target.value)}
+                                placeholder="Mô tả ngắn (không bắt buộc)..."
+                                className="min-w-0 rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-[12.5px] text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                              />
+                              <button
+                                type="submit"
+                                disabled={
+                                  pendingActionKey === 'catalog-add' ||
+                                  !newCatalogDomain.trim()
+                                }
+                                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F766E] hover:bg-[#0D9488] text-white text-[12.5px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                              >
+                                {pendingActionKey === 'catalog-add' ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Plus className="w-3.5 h-3.5" />
+                                )}
+                                <span>Lưu &amp; áp dụng ngay</span>
+                              </button>
+                            </div>
+                            {catalogFormError && (
+                              <div className="text-[12px] font-medium text-[#BE123C]">
+                                {catalogFormError}
+                              </div>
+                            )}
+                          </form>
+                        );
+                      })()}
 
                       <div className="flex flex-col sm:flex-row gap-2">
                         <input
@@ -3930,6 +4117,31 @@ export function ParentApp({
                                     </div>
                                   </div>
                                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                    {(() => {
+                                      const rowPol =
+                                        webCategories.find(
+                                          (c) =>
+                                            (LEGACY_WEB_CATEGORY_MAP[c.id] ?? c.id) ===
+                                            row.categoryId
+                                        )?.policy ?? 'block';
+                                      return (
+                                        <span
+                                          className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold ${
+                                            rowPol === 'block'
+                                              ? 'bg-[#FFF1F2] text-[#BE123C]'
+                                              : rowPol === 'limit'
+                                              ? 'bg-[#FEF3C7] text-[#B45309]'
+                                              : 'bg-[#ECFDF5] text-[#065F46]'
+                                          }`}
+                                        >
+                                          {rowPol === 'block'
+                                            ? 'Chặn'
+                                            : rowPol === 'limit'
+                                            ? 'Hạn chế'
+                                            : 'Mở'}
+                                        </span>
+                                      );
+                                    })()}
                                     {onUpdateDomainCatalogEntry ? (
                                       <select
                                         value={row.categoryId}
@@ -6089,6 +6301,10 @@ export function ParentApp({
             </form>
           </div>
         </div>
+      )}
+
+      {showPrivacyModal && (
+        <PrivacyPolicyModal onClose={() => setShowPrivacyModal(false)} />
       )}
     </div>
   );

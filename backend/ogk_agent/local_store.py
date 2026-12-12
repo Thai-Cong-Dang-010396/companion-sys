@@ -503,6 +503,7 @@ class AgentLocalStore:
     ) -> None:
         with self._lock:
             state = self.get_state_row()
+            was_schedule_locked = bool(state.get("schedule_locked"))
             prev_version = int(state.get("policy_version") or 1)
             prev_reset_seq = int(state.get("usage_reset_seq") or 0)
             pending_ack = bool(state.get("pending_consent_ack"))
@@ -645,6 +646,46 @@ class AgentLocalStore:
                 ),
             )
             self._conn.commit()
+
+            if next_schedule_locked and not was_schedule_locked:
+                self.enqueue_event(
+                    TelemetryEventInput(
+                        idempotencyKey=new_idempotency_key("sched-lock"),
+                        eventType="schedule_locked",
+                        occurredAt=now_iso,
+                        durationMinutes=0,
+                        details={
+                            "dayIndex": now_local.weekday(),
+                            "slotIndex": now_local.hour * 2 + (1 if now_local.minute >= 30 else 0),
+                            "timeLabel": now_local.strftime("%H:%M"),
+                        },
+                    )
+                )
+                self.set_active_notice(
+                    RemoteCommandNoticeSchema(
+                        id=f"sched-{uuid.uuid4().hex[:8]}",
+                        type="lock_now",
+                        title="Ngoài khung giờ cho phép",
+                        message=(
+                            f"Hiện tại ({now_local.strftime('%H:%M')}) nằm ngoài khung giờ được phép trên lịch tuần 7×48. "
+                            "Máy tạm khóa — cuộc gọi khẩn cấp (111, 112, 113, 114, 115) vẫn luôn mở."
+                        ),
+                        sentAt=now_local.strftime("%H:%M"),
+                    )
+                )
+            elif was_schedule_locked and not next_schedule_locked:
+                self.enqueue_event(
+                    TelemetryEventInput(
+                        idempotencyKey=new_idempotency_key("sched-unlock"),
+                        eventType="schedule_unlocked",
+                        occurredAt=now_iso,
+                        durationMinutes=0,
+                        details={"timeLabel": now_local.strftime("%H:%M")},
+                    )
+                )
+                active_notice = self.get_active_notice()
+                if active_notice and active_notice.id.startswith("sched-"):
+                    self.set_active_notice(None)
 
     def save_report_sync(self, sync_data: AgentReportSyncSchema) -> None:
         with self._lock:
@@ -1675,6 +1716,22 @@ class AgentLocalStore:
                     continue
                 exe_path = str(item.get("executablePath") or "").strip() or None
                 sha = str(item.get("sha256") or "").strip().lower() or None
+                extra_paths = [
+                    str(p).strip()
+                    for p in (item.get("extraExecutablePaths") or [])
+                    if str(p).strip()
+                ]
+                extra_shas = [
+                    str(s).strip().lower()
+                    for s in (item.get("extraSha256s") or [])
+                    if str(s).strip()
+                ]
+                item_paths = list(
+                    dict.fromkeys(([exe_path] if exe_path else []) + extra_paths)
+                )
+                item_shas = list(
+                    dict.fromkeys(([sha] if sha else []) + extra_shas)
+                )
                 is_running = bool(item.get("running"))
                 display_name = str(item.get("name") or "").strip() or exe_name
                 matched = _find_match(item)
@@ -1688,22 +1745,20 @@ class AgentLocalStore:
                         else list(dict.fromkeys([*matched.executableNames, exe_name]))
                     )
                     hashes = (
-                        ([sha] if sha else [])
+                        item_shas
                         if was_seed
                         else list(
                             dict.fromkeys(
-                                [h.lower() for h in matched.sha256Hashes]
-                                + ([sha] if sha else [])
+                                [h.lower() for h in matched.sha256Hashes] + item_shas
                             )
                         )
                     )
                     paths = (
-                        ([exe_path] if exe_path else [])
+                        item_paths
                         if was_seed
                         else list(
                             dict.fromkeys(
-                                ([exe_path] if exe_path else [])
-                                + [p for p in matched.executablePaths if p]
+                                item_paths + [p for p in matched.executablePaths if p]
                             )
                         )
                     )
@@ -1785,8 +1840,8 @@ class AgentLocalStore:
                             enabled=True,
                             iconType=item.get("iconType") or "other",
                             executableNames=[exe_name],
-                            sha256Hashes=[sha] if sha else [],
-                            executablePaths=[exe_path] if exe_path else [],
+                            sha256Hashes=item_shas,
+                            executablePaths=item_paths,
                             source="os_discovery",
                             runningNow=is_running,
                         )

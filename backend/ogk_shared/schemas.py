@@ -228,6 +228,8 @@ class DiscoveredAppSchema(BaseModel):
     executableName: str
     executablePath: str | None = None
     sha256: str | None = None
+    extraExecutablePaths: list[str] = Field(default_factory=list)
+    extraSha256s: list[str] = Field(default_factory=list)
     category: AppCategory = "Khác"
     iconType: IconType = "other"
     publisher: str = ""

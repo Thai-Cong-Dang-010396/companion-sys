@@ -215,6 +215,7 @@ _STUDY_TOKENS = (
     "study",
     "unikey",
     "evkey",
+    "notepad",
 )
 
 
@@ -501,10 +502,17 @@ def _scan_windows_installed_apps() -> list[dict[str, Any]]:
                     disp = parts[0].strip()
                     target = parts[1].strip() if len(parts) > 1 else ""
                     lnk_full = (parts[2].strip().lower() if len(parts) > 2 else "").replace("/", "\\")
-                    if lnk_full and any(folder in lnk_full for folder in os_shortcut_folders):
-                        continue
                     target_path = _clean_windows_exe_spec(target)
-                    if not target_path or _is_noisy_executable(
+                    if not target_path:
+                        continue
+                    is_notepad_lnk = target_path.name.lower() == "notepad.exe"
+                    if (
+                        not is_notepad_lnk
+                        and lnk_full
+                        and any(folder in lnk_full for folder in os_shortcut_folders)
+                    ):
+                        continue
+                    if _is_noisy_executable(
                         target_path.name, disp, exe_path=str(target_path)
                     ):
                         continue
@@ -548,6 +556,51 @@ def _scan_windows_installed_apps() -> list[dict[str, Any]]:
                         )
             except OSError:
                 pass
+
+    # Explicitly probe built-in Windows Notepad locations (classic System32 + Windows 11 Store Notepad)
+    # so Notepad is always discovered on the child's machine even when not currently running.
+    sys_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+    prog_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    notepad_candidates: list[Path] = [
+        sys_root / "System32" / "notepad.exe",
+        sys_root / "notepad.exe",
+    ]
+    winapps_dir = prog_files / "WindowsApps"
+    if winapps_dir.is_dir():
+        try:
+            for pkg_dir in sorted(winapps_dir.glob("Microsoft.WindowsNotepad_*")):
+                cand = pkg_dir / "Notepad" / "Notepad.exe"
+                if cand.is_file():
+                    notepad_candidates.append(cand)
+        except OSError:
+            pass
+    if local_app:
+        alias_notepad = Path(local_app) / "Microsoft" / "WindowsApps" / "notepad.exe"
+        if alias_notepad.is_file() and not any(p.is_file() for p in notepad_candidates):
+            notepad_candidates.append(alias_notepad)
+
+    seen_notepad_paths: set[str] = set()
+    for np_path in notepad_candidates:
+        try:
+            if not np_path.is_file():
+                continue
+            resolved_key = str(np_path).lower()
+            if resolved_key in seen_notepad_paths:
+                continue
+            seen_notepad_paths.add(resolved_key)
+            discovered.append(
+                {
+                    "name": "Notepad / Ghi chú",
+                    "executableName": "notepad.exe",
+                    "executablePath": str(np_path),
+                    "publisher": "Microsoft Windows",
+                    "version": "",
+                    "source": "windows_builtin_notepad",
+                    "desktopCategories": "",
+                }
+            )
+        except OSError:
+            continue
 
     return discovered
 
@@ -694,6 +747,7 @@ def discover_installed_and_running_apps(
                 "windows_registry",
                 "windows_shortcut",
                 "windows_local_programs",
+                "windows_builtin_notepad",
                 "linux_desktop",
                 "macos_applications",
             ) and existing.get("source") == "running_process":
@@ -714,6 +768,8 @@ def discover_installed_and_running_apps(
             "executableName": exe_name,
             "executablePath": exe_path,
             "sha256": sha_hex,
+            "extraExecutablePaths": [],
+            "extraSha256s": [],
             "category": category,
             "iconType": icon_type,
             "publisher": str(raw.get("publisher") or ""),
@@ -809,7 +865,8 @@ def discover_installed_and_running_apps(
     except Exception:
         pass
 
-    # Deduplicate by executableName (prefer running + installed metadata)
+    # Deduplicate by executableName (prefer running + installed metadata, while retaining
+    # additional binary paths & SHA-256 hashes when an OS has multiple variants like Notepad)
     dedup_by_exe: dict[str, dict[str, Any]] = {}
     for entry in by_exe_key.values():
         exe_k = entry["executableName"]
@@ -817,20 +874,62 @@ def discover_installed_and_running_apps(
         if prev is None:
             dedup_by_exe[exe_k] = entry
         else:
-            if entry["running"]:
-                prev["running"] = True
-            if not prev.get("sha256") and entry.get("sha256"):
-                prev["sha256"] = entry["sha256"]
-            if not prev.get("executablePath") and entry.get("executablePath"):
-                prev["executablePath"] = entry["executablePath"]
-            if entry["source"] in ("windows_registry", "windows_shortcut") and prev["source"] not in (
+            all_paths = list(
+                dict.fromkeys(
+                    p
+                    for p in (
+                        prev.get("executablePath"),
+                        *prev.get("extraExecutablePaths", []),
+                        entry.get("executablePath"),
+                        *entry.get("extraExecutablePaths", []),
+                    )
+                    if p
+                )
+            )
+            all_shas = list(
+                dict.fromkeys(
+                    s
+                    for s in (
+                        prev.get("sha256"),
+                        *prev.get("extraSha256s", []),
+                        entry.get("sha256"),
+                        *entry.get("extraSha256s", []),
+                    )
+                    if s
+                )
+            )
+            prefer_installed = entry["source"] in (
                 "windows_registry",
                 "windows_shortcut",
+                "windows_builtin_notepad",
+            ) and prev["source"] not in (
+                "windows_registry",
+                "windows_shortcut",
+                "windows_builtin_notepad",
+            )
+            prefer_running = bool(entry["running"]) and not bool(prev["running"])
+            winner = dict(entry if (prefer_installed or prefer_running) else prev)
+            winner["running"] = bool(prev["running"] or entry["running"])
+            if prefer_installed:
+                winner["name"] = entry["name"]
+            elif prev["source"] in (
+                "windows_registry",
+                "windows_shortcut",
+                "windows_builtin_notepad",
             ):
-                entry["running"] = prev["running"]
-                if not entry.get("sha256") and prev.get("sha256"):
-                    entry["sha256"] = prev["sha256"]
-                dedup_by_exe[exe_k] = entry
+                winner["name"] = prev["name"]
+                winner["source"] = prev["source"]
+            if not winner.get("sha256") and all_shas:
+                winner["sha256"] = all_shas[0]
+            if not winner.get("executablePath") and all_paths:
+                winner["executablePath"] = all_paths[0]
+            winner["extraExecutablePaths"] = [
+                p for p in all_paths if p != winner.get("executablePath")
+            ]
+            winner["extraSha256s"] = [
+                s for s in all_shas if s != winner.get("sha256")
+            ]
+            dedup_by_exe[exe_k] = winner
 
     items = list(dedup_by_exe.values())
     items.sort(
@@ -1022,6 +1121,16 @@ def _candidate_executable_paths(
         )
         if local_app:
             search_dirs.append(Path(local_app) / "Microsoft" / "WindowsApps")
+        if clean.lower() == "notepad.exe":
+            winapps_dir = Path(prog_files) / "WindowsApps"
+            if winapps_dir.is_dir():
+                try:
+                    for pkg_dir in sorted(winapps_dir.glob("Microsoft.WindowsNotepad_*")):
+                        notepad_sub = pkg_dir / "Notepad"
+                        if notepad_sub.is_dir():
+                            search_dirs.append(notepad_sub)
+                except OSError:
+                    pass
         for base in (Path(prog_files), Path(prog_x86)):
             search_dirs.extend(
                 [

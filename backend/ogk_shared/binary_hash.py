@@ -186,7 +186,6 @@ def is_lock_exempt_process(
 
 _OS_BUILTIN_APP_EXECUTABLES: frozenset[str] = frozenset(
     {
-        "notepad.exe",
         "mspaint.exe",
         "calc.exe",
         "calculator.exe",
@@ -377,7 +376,6 @@ _OS_PATH_SEGMENTS: tuple[str, ...] = (
 
 _UWP_OS_APP_MARKERS: tuple[str, ...] = (
     "windowsapps\\microsoft.windowscalculator",
-    "windowsapps\\microsoft.windowsnotepad",
     "windowsapps\\microsoft.paint",
     "windowsapps\\microsoft.windowscamera",
     "windowsapps\\microsoft.screensketch",
@@ -417,13 +415,16 @@ def is_os_or_system_application(
     desktop_categories: str = "",
 ) -> bool:
     """
-    Returns True for operating-system utilities, built-in OS tools (Notepad, Calc, Paint,
+    Returns True for operating-system utilities, built-in OS tools (Calc, Paint,
     Terminal, Control Panel, GNOME Settings, Finder...), drivers, runtimes, installers,
-    and daemon processes so Parent app discovery only lists real user-installed apps.
+    and daemon processes so Parent app discovery focuses on user apps (while keeping
+    Notepad discoverable so parents can manage & test it).
     """
     lower = (exe_name or "").strip().lower()
     if not lower:
         return True
+    if lower in ("notepad.exe", "notepad"):
+        return False
     if (
         lower in PROTECTED_SYSTEM_EXECUTABLES
         or lower in LOCK_EXEMPT_SYSTEM_EXECUTABLES
@@ -462,8 +463,6 @@ def is_os_or_system_application(
         if d_low.startswith("kb") and len(d_low) >= 7 and d_low[2:7].isdigit():
             return True
         if d_low in (
-            "notepad",
-            "notepad / ghi chú",
             "paint",
             "calculator",
             "snipping tool",

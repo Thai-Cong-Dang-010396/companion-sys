@@ -51,6 +51,7 @@ from ogk_shared.schemas import (
     TelemetryEventInput,
     TokenRefreshRequest,
     TokenRefreshResponse,
+    is_schedule_slot_allowed,
     utc_iso,
     utc_now,
 )
@@ -140,26 +141,74 @@ class AgentSyncWorker:
         self._last_any_dialog_mono: float = -1e9
         self._seen_blocked_pids: set[tuple[str, int]] = set()
         self._enforce_lock: asyncio.Lock | None = None
+        self._policy_pull_lock: asyncio.Lock | None = None
+        self._post_policy_task: asyncio.Task[Any] | None = None
+        self._post_policy_pending: bool = False
         self._cached_discovered_apps: list[dict[str, Any]] = []
         self._last_discovery_mono: float = -1e9
         self._force_rescan_next: bool = False
         self._applied_cmd_ids: list[str] = []
         self._last_system_enforce_mono: float = -1e9
 
+    def _get_policy_pull_lock(self) -> asyncio.Lock:
+        if self._policy_pull_lock is None:
+            self._policy_pull_lock = asyncio.Lock()
+        return self._policy_pull_lock
+
+    def _schedule_post_policy_sync(self) -> None:
+        self._post_policy_pending = True
+        if self._post_policy_task is not None and not self._post_policy_task.done():
+            return
+
+        async def _runner() -> None:
+            while self._post_policy_pending and not self._stop_requested.is_set():
+                self._post_policy_pending = False
+                try:
+                    grace = evaluate_offline_grace(self.store, self.settings)
+                    await self._enforce_processes_once(grace.enforce_strict_controls)
+                except Exception:
+                    logger.debug("Immediate enforcement after policy:updated failed", exc_info=True)
+                try:
+                    await self.send_heartbeat_once()
+                except Exception:
+                    logger.debug("Immediate heartbeat after policy:updated failed", exc_info=True)
+                self._wake_loops()
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._post_policy_task = loop.create_task(_runner())
+        except RuntimeError:
+            pass
+
     @staticmethod
     def _dns_policy_signature(policy: PolicyBundleSchema) -> tuple[Any, ...]:
-        cats = tuple(sorted((wc.id, wc.policy.value) for wc in (policy.webCategories or [])))
+        cats = tuple(
+            sorted(
+                (LEGACY_WEB_CATEGORY_MAP.get(wc.id, wc.id), wc.policy.value)
+                for wc in (policy.webCategories or [])
+            )
+        )
         overrides = tuple(
             sorted(
-                (o.domain, o.categoryId, bool(o.deleted))
+                (str(o.domain).strip().lower(), o.categoryId, bool(o.deleted))
                 for o in (getattr(policy, "domainCatalogOverrides", []) or [])
             )
         )
+        game_budget_locked = any(
+            b.category == "Game" and bool(b.locked)
+            for b in (getattr(policy, "categoryBudgets", []) or [])
+        )
+        schedule_locked_now = (
+            not bool(is_schedule_slot_allowed(policy.scheduleMatrix))
+        ) and not bool(policy.limitPausedToday)
         return (
+            policy.ageTier.value,
             bool(policy.safeSearchEnabled),
             bool(policy.lockedByParent),
             bool(policy.limitPausedToday),
             bool(policy.quotaLocked),
+            bool(game_budget_locked),
+            schedule_locked_now,
             cats,
             overrides,
         )
@@ -366,46 +415,47 @@ class AgentSyncWorker:
     async def pull_policy(
         self, *, client: httpx.AsyncClient | None = None
     ) -> PolicyBundleSchema:
-        if client is None and self._external_client is None:
-            self.settings.verify_server_pin_if_configured()
-        owns_client = client is None and self._external_client is None
-        active_client = client or self._client_cm()
-        try:
-            resp = await active_client.get(
-                "/api/v1/agent-sync/policy", headers=self._auth_headers()
-            )
-            if resp.status_code == 401 and await self.refresh_tokens(client=active_client):
+        async with self._get_policy_pull_lock():
+            if client is None and self._external_client is None:
+                self.settings.verify_server_pin_if_configured()
+            owns_client = client is None and self._external_client is None
+            active_client = client or self._client_cm()
+            try:
                 resp = await active_client.get(
                     "/api/v1/agent-sync/policy", headers=self._auth_headers()
                 )
-            resp.raise_for_status()
-            bundle = PolicyBundleSchema.model_validate(resp.json())
-            state = self.store.get_state_row()
-            hmac_key = str(state.get("policy_hmac_key") or "")
-            if hmac_key:
-                is_valid = verify_policy_payload(
-                    bundle.model_dump(), bundle.policySignature, hmac_key
-                )
-                if not is_valid:
-                    self.store.record_signature_failure(
-                        "Chữ ký toàn vẹn HMAC-SHA256 của gói chính sách không hợp lệ. Agent giữ nguyên chính sách an toàn trước đó."
+                if resp.status_code == 401 and await self.refresh_tokens(client=active_client):
+                    resp = await active_client.get(
+                        "/api/v1/agent-sync/policy", headers=self._auth_headers()
                     )
-                    logger.warning(
-                        "Rejected tampered policy bundle (version=%s, device=%s)",
-                        bundle.policyVersion,
-                        bundle.deviceId,
+                resp.raise_for_status()
+                bundle = PolicyBundleSchema.model_validate(resp.json())
+                state = self.store.get_state_row()
+                hmac_key = str(state.get("policy_hmac_key") or "")
+                if hmac_key:
+                    is_valid = verify_policy_payload(
+                        bundle.model_dump(), bundle.policySignature, hmac_key
                     )
-                    raise ValueError(
-                        "Invalid HMAC-SHA256 policy signature; tampered policy rejected."
-                    )
-            prev_sig = self._dns_policy_signature(self.store.get_policy())
-            self.store.save_policy(bundle, signature_valid=True)
-            if self._dns_policy_signature(bundle) != prev_sig:
-                await asyncio.to_thread(flush_os_dns_cache)
-            return bundle
-        finally:
-            if owns_client:
-                await active_client.aclose()
+                    if not is_valid:
+                        self.store.record_signature_failure(
+                            "Chữ ký toàn vẹn HMAC-SHA256 của gói chính sách không hợp lệ. Agent giữ nguyên chính sách an toàn trước đó."
+                        )
+                        logger.warning(
+                            "Rejected tampered policy bundle (version=%s, device=%s)",
+                            bundle.policyVersion,
+                            bundle.deviceId,
+                        )
+                        raise ValueError(
+                            "Invalid HMAC-SHA256 policy signature; tampered policy rejected."
+                        )
+                prev_sig = self._dns_policy_signature(self.store.get_policy())
+                self.store.save_policy(bundle, signature_valid=True)
+                if self._dns_policy_signature(bundle) != prev_sig:
+                    await asyncio.to_thread(flush_os_dns_cache)
+                return bundle
+            finally:
+                if owns_client:
+                    await active_client.aclose()
 
     async def pull_reports(
         self, *, client: httpx.AsyncClient | None = None
@@ -620,6 +670,12 @@ class AgentSyncWorker:
                 executableName=str(item["executableName"]),
                 executablePath=item.get("executablePath"),
                 sha256=item.get("sha256"),
+                extraExecutablePaths=[
+                    str(p) for p in (item.get("extraExecutablePaths") or []) if p
+                ],
+                extraSha256s=[
+                    str(s).lower() for s in (item.get("extraSha256s") or []) if s
+                ],
                 category=item.get("category") or "Khác",
                 iconType=item.get("iconType") or "other",
                 publisher=str(item.get("publisher") or ""),
@@ -825,16 +881,16 @@ class AgentSyncWorker:
                         await self.pull_policy()
                         if self._cached_discovered_apps:
                             self.store.merge_discovered_apps(self._cached_discovered_apps)
-                        self._wake_loops()
-                    except httpx.HTTPError:
-                        pass
+                    except Exception:
+                        logger.debug("Immediate pull_policy on policy:updated failed", exc_info=True)
+                    self._schedule_post_policy_sync()
                 elif frame.get("type") == "apps:rescan":
                     self._force_rescan_next = True
                     self._wake_loops()
                 elif frame.get("type") == "report:updated":
                     try:
                         await self.pull_reports()
-                    except httpx.HTTPError:
+                    except Exception:
                         pass
 
     async def run_background_loops(self) -> None:
@@ -1053,6 +1109,15 @@ class AgentSyncWorker:
 
     def stop(self) -> None:
         self._stop_requested.set()
+        self._post_policy_pending = False
+        if self._post_policy_task is not None and not self._post_policy_task.done():
+            try:
+                if self._loop is not None:
+                    self._loop.call_soon_threadsafe(self._post_policy_task.cancel)
+                else:
+                    self._post_policy_task.cancel()
+            except Exception:
+                pass
         if self._loop is not None and self._stop_event is not None:
             try:
                 self._loop.call_soon_threadsafe(self._stop_event.set)

@@ -113,6 +113,8 @@ export default function App() {
   const [parentDevices, setParentDevices] = useState<ParentDeviceSummary[]>([]);
   const [childrenList, setChildrenList] = useState<ChildProfileItem[]>([]);
   const [selectedChildId, setSelectedChildId] = useState<string>('');
+  const selectedChildIdRef = useRef<string>('');
+  selectedChildIdRef.current = selectedChildId;
   const [parentProfile, setParentProfile] = useState<ParentAuthProfile | null>(null);
   const [policyVersion, setPolicyVersion] = useState<number>(1);
   const [policySignature, setPolicySignature] = useState<string | null>(null);
@@ -287,7 +289,7 @@ export default function App() {
       setPolicySignature(snapshot.policySignature ?? null);
     }
     if (snapshot.childId) {
-      setSelectedChildId(snapshot.childId);
+      setSelectedChildId((prev) => prev || snapshot.childId || '');
     }
   }, []);
 
@@ -455,7 +457,12 @@ export default function App() {
           applySnapshot(snapshot);
           setParentDevices(devList);
           setChildrenList(childRows);
-          if (!selectedChildId && childRows.length > 0) {
+          if (
+            childRows.length > 0 &&
+            (!selectedChildIdRef.current ||
+              !childRows.some((c) => c.id === selectedChildIdRef.current))
+          ) {
+            selectedChildIdRef.current = childRows[0].id;
             setSelectedChildId(childRows[0].id);
           }
           if (profile) setParentProfile(profile);
@@ -471,7 +478,12 @@ export default function App() {
         if (signal?.aborted) return;
         setParentDevices(devList);
         setChildrenList(childRows);
-        if (!selectedChildId && childRows.length > 0) {
+        if (
+          childRows.length > 0 &&
+          (!selectedChildIdRef.current ||
+            !childRows.some((c) => c.id === selectedChildIdRef.current))
+        ) {
+          selectedChildIdRef.current = childRows[0].id;
           setSelectedChildId(childRows[0].id);
         }
         if (profile) setParentProfile(profile);
@@ -522,7 +534,6 @@ export default function App() {
       client,
       isMockMode,
       isParentAuthenticated,
-      selectedChildId,
       applySnapshot,
       clearParentData,
       updateConfig,
@@ -534,6 +545,7 @@ export default function App() {
     (nextDeviceId: string) => {
       const matched = parentDevices.find((d) => d.deviceId === nextDeviceId);
       if (matched?.childId) {
+        selectedChildIdRef.current = matched.childId;
         setSelectedChildId(matched.childId);
       }
       updateConfig({ deviceId: nextDeviceId });
@@ -543,6 +555,7 @@ export default function App() {
 
   const handleSelectChild = useCallback(
     (nextChildId: string) => {
+      selectedChildIdRef.current = nextChildId;
       setSelectedChildId(nextChildId);
       const devForChild = parentDevices.find((d) => d.childId === nextChildId);
       if (devForChild && devForChild.deviceId !== config.deviceId) {
@@ -1385,7 +1398,19 @@ export default function App() {
     note?: string
   ): Promise<boolean> => {
     const prevMatrix = scheduleMatrix;
+    const prevScheduleLocked = scheduleLocked;
+    const prevPaused = limitPausedToday;
+    const prevAllowed = isScheduleSlotAllowed(prevMatrix);
+    const nextAllowed = isScheduleSlotAllowed(nextMatrix);
+    const noteLower = (note ?? '').toLowerCase();
+
     setScheduleMatrix(nextMatrix);
+    if (!nextAllowed && (prevAllowed || noteLower.includes('khóa khung'))) {
+      setLimitPausedToday(false);
+      setScheduleLocked(true);
+    } else if (nextAllowed) {
+      setScheduleLocked(false);
+    }
     setPendingActionKey('schedule-matrix');
     try {
       const snapshot = await client.parent.updateScheduleMatrix(
@@ -1394,12 +1419,16 @@ export default function App() {
       );
       applySnapshot(snapshot);
       showActionSuccess(
-        'Đã lưu ma trận lịch tuần 7×48 (bước 30 phút) và đồng bộ xuống máy con.'
+        !nextAllowed
+          ? 'Đã khóa khung giờ hiện tại và đồng bộ lệnh khóa xuống máy con.'
+          : 'Đã lưu ma trận lịch tuần 7×48 (bước 30 phút) và đồng bộ xuống máy con.'
       );
       return true;
     } catch (err) {
       if (!isMockMode && config.serverUrl) {
         setScheduleMatrix(prevMatrix);
+        setScheduleLocked(prevScheduleLocked);
+        setLimitPausedToday(prevPaused);
         if (!handleParentUnauthorized(err)) {
           showActionError(
             formatParentApiError(err, 'Không thể lưu lịch tuần 7×48.')
@@ -1499,9 +1528,10 @@ export default function App() {
     try {
       const created = await client.parent.createChild(payload);
       setChildrenList((prev) => [...prev, created]);
+      selectedChildIdRef.current = created.id;
       setSelectedChildId(created.id);
       showActionSuccess(
-        `Đã thêm hồ sơ Bé ${created.name} (${created.age} tuổi). Bạn có thể tạo mã ghép đôi cho các thiết bị của bé.`
+        `Đã thêm hồ sơ Bé ${created.name} (${created.age} tuổi). Hãy bấm “Ghép đôi máy trẻ (Mã 8 ký tự)” để kết nối máy của bé.`
       );
       return true;
     } catch (err) {
@@ -1776,14 +1806,23 @@ export default function App() {
           isOpen={isPairingModalOpen}
           onClose={() => setIsPairingModalOpen(false)}
           client={client}
+          childrenList={childrenList}
+          selectedChildId={selectedChildId}
           selectedChild={
             childrenList.find((c) => c.id === selectedChildId) ?? null
           }
+          onChildrenUpdated={(nextChildren) => {
+            setChildrenList(nextChildren);
+          }}
           onDevicesUpdated={(nextDevices) => {
             setParentDevices(nextDevices);
             client.parent.listChildren().then(setChildrenList).catch(() => {});
           }}
-          onDevicePaired={(newDeviceId) => {
+          onDevicePaired={(newDeviceId, targetChildId) => {
+            if (targetChildId) {
+              selectedChildIdRef.current = targetChildId;
+              setSelectedChildId(targetChildId);
+            }
             updateConfig({ deviceId: newDeviceId });
             showActionSuccess(
               `Đã ghép đôi thành công và chuyển sang thiết bị ${newDeviceId}.`

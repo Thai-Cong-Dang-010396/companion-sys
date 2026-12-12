@@ -1337,6 +1337,43 @@ export class OgkMockAdapter {
     }
     this.state.dnsStats = stats;
 
+    const norm = decision.domain;
+    const digest = Array.from(norm).reduce(
+      (acc, ch, idx) => acc + (idx + 1) * ch.charCodeAt(0),
+      0
+    );
+    const oct3 = (digest % 200) + 1;
+    const oct4 = ((Math.floor(digest / 7) % 200) + 10);
+    const synthIpv4 = `104.18.${oct3}.${oct4}`;
+    const synthIpv6 = `2606:4700:4700::${oct3.toString(16)}:${oct4.toString(16)}`;
+    const knownCnames: Record<string, string> = {
+      'www.facebook.com': 'star-mini.c10r.facebook.com',
+      'm.facebook.com': 'star-mini.c10r.facebook.com',
+      'www.instagram.com': 'z-p42-instagram.c10r.instagram.com',
+      'www.tiktok.com': 'www.tiktok.com.edgekey.net',
+      'play.roblox.com': 'roblox.com',
+      'web.roblox.com': 'roblox.com',
+      'store.steampowered.com': 'store.steampowered.com.edgesuite.net',
+    };
+    const parts = norm.split('.');
+    const cnameTarget =
+      knownCnames[norm] ??
+      (parts.length >= 3 &&
+      ['www', 'm', 'cdn', 'api', 'play', 'web', 'sub', 'app', 'vip'].includes(
+        parts[0]
+      )
+        ? parts.slice(1).join('.')
+        : null);
+
+    let safeReason = decision.reason;
+    if (decision.action === 'safesearch') {
+      if (qtype === 'CNAME') {
+        safeReason = `Cưỡng chế ${decision.safeSearchProvider || 'SafeSearch'} (truy vấn CNAME): trả bản ghi CNAME → ${decision.safeSearchTarget}.`;
+      } else if (qtype === 'AAAA') {
+        safeReason = `Cưỡng chế ${decision.safeSearchProvider || 'SafeSearch'} (truy vấn AAAA): trả CNAME → ${decision.safeSearchTarget} và ẩn IPv6 gốc để tránh vượt SafeSearch.`;
+      }
+    }
+
     const answers =
       decision.action === 'block'
         ? []
@@ -1345,7 +1382,7 @@ export class OgkMockAdapter {
             {
               name: decision.domain,
               type: 'CNAME',
-              ttl: '300',
+              ttl: '5',
               value: decision.safeSearchTarget || 'forcesafesearch.google.com',
             },
             ...(qtype === 'A' && decision.safeSearchIp
@@ -1354,23 +1391,60 @@ export class OgkMockAdapter {
                     name:
                       decision.safeSearchTarget || 'forcesafesearch.google.com',
                     type: 'A',
-                    ttl: '300',
+                    ttl: '5',
                     value: decision.safeSearchIp,
                   },
                 ]
               : []),
           ]
+        : qtype === 'CNAME'
+        ? cnameTarget
+          ? [
+              {
+                name: decision.domain,
+                type: 'CNAME',
+                ttl: '5',
+                value: cnameTarget,
+              },
+            ]
+          : []
+        : qtype === 'AAAA'
+        ? [
+            {
+              name: decision.domain,
+              type: 'AAAA',
+              ttl: '5',
+              value: synthIpv6,
+            },
+          ]
+        : cnameTarget
+        ? [
+            {
+              name: decision.domain,
+              type: 'CNAME',
+              ttl: '5',
+              value: cnameTarget,
+            },
+            {
+              name: cnameTarget,
+              type: 'A',
+              ttl: '5',
+              value: synthIpv4,
+            },
+          ]
         : [
             {
               name: decision.domain,
-              type: qtype,
-              ttl: '300',
-              value: qtype === 'AAAA' ? '2606:4700::6810' : '104.18.2.20',
+              type: 'A',
+              ttl: '5',
+              value: synthIpv4,
             },
           ];
 
     return {
       ...decision,
+      qtype,
+      reason: safeReason,
       wireResponse: {
         valid: true,
         txId: 4660,
@@ -1433,28 +1507,27 @@ export class OgkMockAdapter {
     const map = new Map<string, DomainCatalogRuleOverride>(
       current.map((item) => [normalizeDomain(item.domain), item])
     );
-    const builtIn = DOMAIN_CLASSIFICATION_TABLE.some((r) => r.domain === clean);
+    const builtIn = DOMAIN_CLASSIFICATION_TABLE.find((r) => r.domain === clean);
     const existingOv = map.get(clean);
     const alreadyActive =
       (existingOv && !existingOv.deleted) ||
       (builtIn && (!existingOv || !existingOv.deleted));
-    if (alreadyActive) {
-      throw new Error(
-        'Tên miền này đã có trong bảng phân loại, vui lòng dùng nút Sửa.'
-      );
-    }
+    const cleanedNote = (payload.note ?? '').trim() || builtIn?.note || '';
+
     map.set(clean, {
       domain: clean,
       categoryId: payload.categoryId,
-      note: (payload.note ?? '').trim(),
+      note: cleanedNote,
       deleted: false,
     });
     this.state.domainCatalogOverrides = Array.from(map.values());
     const catLabel = WEB_CATEGORY_BY_ID[payload.categoryId].name;
     this.pushAuditLog(
       'Phụ huynh',
-      'domain_catalog_entry_added',
-      `Thêm tên miền ${clean} vào nhóm “${catLabel}”.`
+      alreadyActive
+        ? 'domain_catalog_entry_updated'
+        : 'domain_catalog_entry_added',
+      `${alreadyActive ? 'Cập nhật' : 'Thêm'} tên miền ${clean} vào nhóm “${catLabel}” và áp dụng luật lọc ngay.`
     );
     const snap = await this.getSnapshot();
     this.emit({ type: 'device:snapshot', payload: snap });
@@ -2213,7 +2286,14 @@ export class OgkMockAdapter {
     scheduleMatrix: boolean[][],
     note?: string
   ): Promise<OgkStateSnapshot> {
+    const prevAllowed = isScheduleSlotAllowed(this.state.scheduleMatrix);
     this.state.scheduleMatrix = scheduleMatrix.map((row) => [...row]);
+    const nextAllowed = isScheduleSlotAllowed(this.state.scheduleMatrix);
+    const noteLower = (note ?? '').toLowerCase();
+    if (!nextAllowed && (prevAllowed || noteLower.includes('khóa khung'))) {
+      this.state.limitPausedToday = false;
+    }
+
     const allowedSlots = scheduleMatrix
       .flat()
       .filter((cell) => Boolean(cell)).length;
@@ -2231,6 +2311,21 @@ export class OgkMockAdapter {
       allowedSlots,
     });
     this.reevaluateQuotaLock(true, true);
+    if (this.state.scheduleLocked) {
+      const hhmm = new Date().toLocaleTimeString('vi-VN', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      this.state.remoteNotice = {
+        id: `sched-${Date.now()}`,
+        type: 'lock_now',
+        title: 'Ngoài khung giờ cho phép',
+        message: `Hiện tại (${hhmm}) nằm ngoài khung giờ được phép trên lịch tuần 7×48. Máy tạm khóa — cuộc gọi khẩn cấp (111, 112, 113, 114, 115) vẫn luôn mở.`,
+        sentAt: hhmm,
+      };
+    } else if (this.state.remoteNotice?.id.startsWith('sched-')) {
+      this.state.remoteNotice = null;
+    }
     const snap = await this.getSnapshot();
     this.emit({ type: 'device:snapshot', payload: snap });
     return snap;

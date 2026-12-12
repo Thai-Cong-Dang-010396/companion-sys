@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ChildProfileItem,
   EnrollmentCodeResponse,
   OgkClient,
   OgkHttpError,
@@ -20,23 +21,30 @@ interface ParentPairingModalProps {
   isOpen: boolean;
   onClose: () => void;
   client: OgkClient;
+  childrenList?: ChildProfileItem[];
+  selectedChildId?: string;
   selectedChild?: { id: string; name: string; age: number } | null;
+  onChildrenUpdated?: (children: ChildProfileItem[]) => void;
   onDevicesUpdated: (devices: ParentDeviceSummary[]) => void;
-  onDevicePaired: (deviceId: string) => void;
+  onDevicePaired: (deviceId: string, childId?: string) => void;
 }
 
 export function ParentPairingModal({
   isOpen,
   onClose,
   client,
+  childrenList = [],
+  selectedChildId = '',
   selectedChild,
+  onChildrenUpdated,
   onDevicesUpdated,
   onDevicePaired,
 }: ParentPairingModalProps) {
+  const [targetChildChoice, setTargetChildChoice] = useState<string>('__new__');
   const [deviceName, setDeviceName] = useState('PC-Hoc-Tap');
-  const [childName, setChildName] = useState(selectedChild?.name ?? 'An');
+  const [childName, setChildName] = useState(selectedChild?.name ?? '');
   const [childAge, setChildAge] = useState(
-    selectedChild?.age ? String(selectedChild.age) : '11'
+    selectedChild?.age ? String(selectedChild.age) : '10'
   );
 
   const [generating, setGenerating] = useState(false);
@@ -52,13 +60,29 @@ export function ParentPairingModal({
   >(null);
 
   const wasOpenRef = useRef(false);
+  const targetChildIdForCodeRef = useRef<string | undefined>(undefined);
 
   // Reset modal state ONLY when transitioning from closed -> open (never on device list updates)
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
-      if (selectedChild) {
-        setChildName(selectedChild.name);
-        setChildAge(String(selectedChild.age));
+      const initialChild =
+        childrenList.find((c) => c.id === selectedChildId) ??
+        (selectedChild
+          ? childrenList.find((c) => c.id === selectedChild.id) ?? selectedChild
+          : undefined) ??
+        childrenList[0] ??
+        null;
+
+      if (initialChild) {
+        setTargetChildChoice(initialChild.id);
+        setChildName(initialChild.name);
+        setChildAge(String(initialChild.age));
+        targetChildIdForCodeRef.current = initialChild.id;
+      } else {
+        setTargetChildChoice('__new__');
+        setChildName('');
+        setChildAge('10');
+        targetChildIdForCodeRef.current = undefined;
       }
       setError(null);
       setCodeData(null);
@@ -68,7 +92,7 @@ export function ParentPairingModal({
       setPairedDeviceIdFallback(null);
     }
     wasOpenRef.current = isOpen;
-  }, [isOpen, selectedChild]);
+  }, [isOpen, childrenList, selectedChildId, selectedChild]);
 
   // Countdown timer for the 10-minute code
   useEffect(() => {
@@ -112,7 +136,10 @@ export function ParentPairingModal({
             latest.find((d) => d.deviceId === targetId) ?? null;
           setPairedDevice(matched);
           setPairedDeviceIdFallback(targetId);
-          onDevicePaired(targetId);
+          onDevicePaired(
+            targetId,
+            matched?.childId || targetChildIdForCodeRef.current
+          );
         } else if (codeStatus.status === 'expired') {
           setSecondsLeft(0);
           setError('Mã ghép đôi đã hết hạn. Vui lòng tạo mã mới.');
@@ -138,6 +165,12 @@ export function ParentPairingModal({
 
   if (!isOpen) return null;
 
+  const isCreatingNewChild = targetChildChoice === '__new__';
+  const activeExistingChild = !isCreatingNewChild
+    ? childrenList.find((c) => c.id === targetChildChoice) ??
+      (selectedChild?.id === targetChildChoice ? selectedChild : null)
+    : null;
+
   const handleGenerateCode = async (e: React.FormEvent) => {
     e.preventDefault();
     setGenerating(true);
@@ -146,12 +179,42 @@ export function ParentPairingModal({
     setPairedDeviceIdFallback(null);
 
     try {
-      const ageNum = Number.parseInt(childAge.trim(), 10);
+      const cleanName = (
+        activeExistingChild?.name ?? childName
+      ).trim();
+      const ageNum = Number.parseInt(
+        String(activeExistingChild?.age ?? childAge).trim(),
+        10
+      );
+      if (isCreatingNewChild && !cleanName) {
+        setError('Vui lòng nhập tên của bé.');
+        setGenerating(false);
+        return;
+      }
+      const validAge =
+        Number.isInteger(ageNum) && ageNum >= 3 && ageNum <= 18 ? ageNum : 10;
+
+      let resolvedChildId = activeExistingChild?.id;
+      if (isCreatingNewChild) {
+        const createdChild = await client.parent.createChild({
+          name: cleanName,
+          age: validAge,
+        });
+        resolvedChildId = createdChild.id;
+        setTargetChildChoice(createdChild.id);
+        setChildName(createdChild.name);
+        setChildAge(String(createdChild.age));
+        if (onChildrenUpdated) {
+          onChildrenUpdated([...childrenList, createdChild]);
+        }
+      }
+
+      targetChildIdForCodeRef.current = resolvedChildId;
       const res = await client.parent.createEnrollmentCode({
         deviceName: deviceName.trim() || 'PC-Hoc-Tap',
-        childName: childName.trim() || 'An',
-        childAge: Number.isInteger(ageNum) && ageNum > 0 ? ageNum : 11,
-        ...(selectedChild?.id ? { childId: selectedChild.id } : {}),
+        childName: cleanName || 'An',
+        childAge: validAge,
+        ...(resolvedChildId ? { childId: resolvedChildId } : {}),
       });
       setCodeData(res);
       setSecondsLeft(res.expiresInSeconds);
@@ -223,6 +286,45 @@ export function ParentPairingModal({
 
         <div className="p-6 space-y-4">
           <form onSubmit={handleGenerateCode} className="space-y-3.5">
+            <div>
+              <label
+                htmlFor="pair-child-selector"
+                className="block text-[12.5px] font-semibold text-[#102A43] mb-1"
+              >
+                Chọn hồ sơ trẻ cần ghép đôi máy
+              </label>
+              <select
+                id="pair-child-selector"
+                value={targetChildChoice}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setTargetChildChoice(val);
+                  setCodeData(null);
+                  setError(null);
+                  setPairedDevice(null);
+                  setPairedDeviceIdFallback(null);
+                  if (val === '__new__') {
+                    setChildName('');
+                    setChildAge('10');
+                  } else {
+                    const matched = childrenList.find((c) => c.id === val);
+                    if (matched) {
+                      setChildName(matched.name);
+                      setChildAge(String(matched.age));
+                    }
+                  }
+                }}
+                className="w-full rounded-xl border border-[#99F6E4] bg-[#F0FDFA]/50 px-3 py-2 text-[13.5px] font-semibold text-[#102A43] focus:outline-none focus:border-[#0F766E] cursor-pointer"
+              >
+                {childrenList.map((child) => (
+                  <option key={child.id} value={child.id}>
+                    Bé {child.name} ({child.age} tuổi) · {child.deviceCount} máy
+                  </option>
+                ))}
+                <option value="__new__">+ Tạo hồ sơ bé mới ngay...</option>
+              </select>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="sm:col-span-1">
                 <label
@@ -235,8 +337,10 @@ export function ParentPairingModal({
                   id="pair-child-name"
                   type="text"
                   value={childName}
+                  disabled={!isCreatingNewChild}
+                  placeholder="Tên bé..."
                   onChange={(e) => setChildName(e.target.value)}
-                  className="w-full rounded-xl border border-[#CBD5E1] px-3 py-2 text-[13.5px] text-[#102A43] focus:outline-none focus:border-[#0F766E]"
+                  className="w-full rounded-xl border border-[#CBD5E1] px-3 py-2 text-[13.5px] text-[#102A43] focus:outline-none focus:border-[#0F766E] disabled:bg-[#F8FAFC] disabled:text-[#475569]"
                 />
               </div>
               <div className="sm:col-span-1">
@@ -249,11 +353,12 @@ export function ParentPairingModal({
                 <input
                   id="pair-child-age"
                   type="number"
-                  min={4}
+                  min={3}
                   max={18}
                   value={childAge}
+                  disabled={!isCreatingNewChild}
                   onChange={(e) => setChildAge(e.target.value)}
-                  className="w-full rounded-xl border border-[#CBD5E1] px-3 py-2 text-[13.5px] text-[#102A43] font-mono-num focus:outline-none focus:border-[#0F766E]"
+                  className="w-full rounded-xl border border-[#CBD5E1] px-3 py-2 text-[13.5px] text-[#102A43] font-mono-num focus:outline-none focus:border-[#0F766E] disabled:bg-[#F8FAFC] disabled:text-[#475569]"
                 />
               </div>
               <div className="sm:col-span-1">

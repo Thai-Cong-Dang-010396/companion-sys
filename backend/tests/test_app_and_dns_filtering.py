@@ -189,9 +189,8 @@ class TestSha256AppControlAndDialog(unittest.TestCase):
         self.assertEqual(match.process_name, "discord")
 
     def test_os_and_system_applications_are_excluded_from_discovery(self) -> None:
-        # Built-in OS tools, drivers, runtimes & system paths must be ignored
+        # Built-in OS tools (other than Notepad), drivers, runtimes & system paths must be ignored
         os_cases = [
-            ("notepad.exe", r"C:\Windows\System32\notepad.exe", "Notepad / Ghi chú", "Microsoft Windows", ""),
             ("calc.exe", r"C:\Windows\System32\calc.exe", "Calculator", "Microsoft", ""),
             ("mspaint.exe", r"C:\Windows\System32\mspaint.exe", "Paint", "Microsoft", ""),
             ("regedit.exe", r"C:\Windows\regedit.exe", "Registry Editor", "Microsoft", ""),
@@ -212,8 +211,10 @@ class TestSha256AppControlAndDialog(unittest.TestCase):
                 f"Expected OS app to be excluded: {exe} ({path})",
             )
 
-        # Real user-installed applications across all 4 categories must be kept
+        # Real user-installed applications across all 4 categories + Notepad must be kept
         user_cases = [
+            ("notepad.exe", r"C:\Windows\System32\notepad.exe", "Notepad / Ghi chú", "Microsoft Windows", ""),
+            ("Notepad.exe", r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2405.13.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe", "Windows Notepad", "Microsoft Corporation", ""),
             ("chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe", "Google Chrome", "Google LLC", ""),
             ("msedge.exe", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "Microsoft Edge", "Microsoft Corporation", ""),
             ("Code.exe", r"C:\Users\An\AppData\Local\Programs\Microsoft VS Code\Code.exe", "Visual Studio Code", "Microsoft Corporation", ""),
@@ -721,6 +722,153 @@ class TestLocalDnsProxyWireProtocol(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res_ext["rcode"], RCODE_NXDOMAIN)
         finally:
             await proxy.stop()
+
+    async def test_cap_dns_response_ttls_preserves_pointers_and_skips_edns_opt(self) -> None:
+        from ogk_agent.dns_proxy import (
+            DNS_TYPE_A,
+            DNS_TYPE_CNAME,
+            RCODE_NOERROR,
+            _build_rr,
+            build_dns_query_packet,
+            cap_dns_response_ttls,
+            encode_dns_name,
+            parse_dns_query,
+            parse_dns_response_summary,
+        )
+
+        qname = "www.example.com"
+        query = build_dns_query_packet(qname, qtype=DNS_TYPE_A, tx_id=0x55AA)
+        q = parse_dns_query(query)
+        assert q is not None
+
+        cname_rr = _build_rr(b"\xc0\x0c", DNS_TYPE_CNAME, encode_dns_name("cdn.example.com"), ttl=3600)
+        a_rr = _build_rr("cdn.example.com", DNS_TYPE_A, b"\x5d\xb8\xd8\x22", ttl=1800)
+        opt_rr = _build_rr(b"\x00", 41, b"", ttl=0x00008000, rclass=4096)
+
+        header = b"\x55\xaa\x81\x80\x00\x01\x00\x02\x00\x00\x00\x01"
+        question_sec = query[12:]
+        raw_resp = header + question_sec + cname_rr + a_rr + opt_rr
+
+        capped = cap_dns_response_ttls(raw_resp, max_ttl=5)
+        self.assertEqual(len(capped), len(raw_resp))
+        summary = parse_dns_response_summary(capped)
+        self.assertTrue(summary["valid"])
+        self.assertEqual(summary["rcode"], RCODE_NOERROR)
+        self.assertEqual(len(summary["answers"]), 2)
+        self.assertEqual(summary["answers"][0]["type"], "CNAME")
+        self.assertEqual(summary["answers"][0]["ttl"], "5")
+        self.assertEqual(summary["answers"][1]["type"], "A")
+        self.assertEqual(summary["answers"][1]["ttl"], "5")
+        self.assertEqual(capped[-6:-2], b"\x00\x00\x80\x00")
+
+    async def test_resolve_wire_test_query_distinguishes_a_cname_aaaa(self) -> None:
+        from ogk_agent.dns_proxy import (
+            DNS_TYPE_A,
+            DNS_TYPE_AAAA,
+            DNS_TYPE_CNAME,
+            DnsPolicyConfig,
+            LocalDnsProxyServer,
+        )
+
+        proxy = LocalDnsProxyServer(
+            policy_provider=lambda: DnsPolicyConfig(
+                age_tier="12-14",
+                safe_search_enabled=True,
+                category_policies={
+                    "education": "allow",
+                    "social": "allow",
+                    "games": "block",
+                    "entertainment": "limit",
+                    "inappropriate": "block",
+                    "uncategorized": "block",
+                },
+            )
+        )
+
+        sub_a = await proxy.resolve_wire_test_query("www.facebook.com", DNS_TYPE_A, try_upstream=False)
+        sub_cname = await proxy.resolve_wire_test_query("www.facebook.com", DNS_TYPE_CNAME, try_upstream=False)
+        sub_aaaa = await proxy.resolve_wire_test_query("www.facebook.com", DNS_TYPE_AAAA, try_upstream=False)
+        apex_a = await proxy.resolve_wire_test_query("hust.edu.vn", DNS_TYPE_A, try_upstream=False)
+        apex_cname = await proxy.resolve_wire_test_query("hust.edu.vn", DNS_TYPE_CNAME, try_upstream=False)
+        apex_aaaa = await proxy.resolve_wire_test_query("hust.edu.vn", DNS_TYPE_AAAA, try_upstream=False)
+        ss_a = await proxy.resolve_wire_test_query("www.google.com", DNS_TYPE_A, try_upstream=False)
+        ss_cname = await proxy.resolve_wire_test_query("www.google.com", DNS_TYPE_CNAME, try_upstream=False)
+        ss_aaaa = await proxy.resolve_wire_test_query("www.google.com", DNS_TYPE_AAAA, try_upstream=False)
+        blk_aaaa = await proxy.resolve_wire_test_query("roblox.com", DNS_TYPE_AAAA, try_upstream=False)
+
+        self.assertEqual([a["type"] for a in sub_a["wireResponse"]["answers"]], ["CNAME", "A"])
+        self.assertEqual([a["type"] for a in sub_cname["wireResponse"]["answers"]], ["CNAME"])
+        self.assertEqual([a["type"] for a in sub_aaaa["wireResponse"]["answers"]], ["AAAA"])
+
+        self.assertEqual([a["type"] for a in apex_a["wireResponse"]["answers"]], ["A"])
+        self.assertEqual(apex_cname["wireResponse"]["answers"], [])
+        self.assertEqual(apex_cname["wireResponse"]["qtype"], "CNAME")
+        self.assertEqual([a["type"] for a in apex_aaaa["wireResponse"]["answers"]], ["AAAA"])
+
+        self.assertEqual([a["type"] for a in ss_a["wireResponse"]["answers"]], ["CNAME", "A"])
+        self.assertEqual([a["type"] for a in ss_cname["wireResponse"]["answers"]], ["CNAME"])
+        self.assertEqual([a["type"] for a in ss_aaaa["wireResponse"]["answers"]], ["CNAME"])
+
+        self.assertEqual(blk_aaaa["action"], "block")
+        self.assertEqual(blk_aaaa["qtype"], "AAAA")
+        self.assertEqual(blk_aaaa["wireResponse"]["rcodeLabel"], "NXDOMAIN")
+
+    async def test_repeated_toggles_and_domain_assignment_apply_wire_immediately(self) -> None:
+        from ogk_agent.dns_proxy import _build_rr
+
+        state_cfg = {
+            "social": "block",
+            "games": "block",
+            "education": "allow",
+            "entertainment": "limit",
+            "inappropriate": "block",
+            "uncategorized": "block",
+        }
+        overrides: dict[str, str] = {}
+
+        async def _fake_upstream(raw_packet: bytes, qname: str, qtype: int) -> bytes:
+            question = parse_dns_query(raw_packet)
+            assert question is not None
+            ip_bytes = socket.inet_pton(socket.AF_INET, "104.18.2.20")
+            rr = _build_rr(qname, DNS_TYPE_A, ip_bytes, ttl=3600)
+            return build_dns_response(raw_packet, question, rcode=RCODE_NOERROR, answers=[rr])
+
+        proxy = LocalDnsProxyServer(
+            policy_provider=lambda: DnsPolicyConfig(
+                age_tier="9-11",
+                safe_search_enabled=True,
+                category_policies=dict(state_cfg),
+                domain_category_overrides=dict(overrides),
+            ),
+            upstream_resolver=_fake_upstream,
+        )
+
+        # Toggle 1: block -> allow (must return NOERROR and cap upstream TTL 3600 -> 5s)
+        r1 = await proxy.resolve_wire_test_query("www.facebook.com", DNS_TYPE_A)
+        self.assertEqual(r1["wireResponse"]["rcodeLabel"], "NXDOMAIN")
+        state_cfg["social"] = "allow"
+        r2 = await proxy.resolve_wire_test_query("www.facebook.com", DNS_TYPE_A)
+        self.assertEqual(r2["wireResponse"]["rcodeLabel"], "NOERROR")
+        self.assertEqual(r2["wireResponse"]["answers"][0]["ttl"], "5")
+
+        # Toggle 2 & 3: allow -> block -> limit -> block
+        state_cfg["social"] = "block"
+        r3 = await proxy.resolve_wire_test_query("www.facebook.com", DNS_TYPE_A)
+        self.assertEqual(r3["wireResponse"]["rcodeLabel"], "NXDOMAIN")
+        state_cfg["social"] = "limit"
+        r4 = await proxy.resolve_wire_test_query("www.facebook.com", DNS_TYPE_A)
+        self.assertEqual(r4["wireResponse"]["rcodeLabel"], "NOERROR")
+        state_cfg["social"] = "block"
+        r5 = await proxy.resolve_wire_test_query("www.facebook.com", DNS_TYPE_A)
+        self.assertEqual(r5["wireResponse"]["rcodeLabel"], "NXDOMAIN")
+
+        # Assign new domain to blocked group 'games' and re-assign existing 'roblox.com' to 'education'
+        overrides["new-game-portal.example.net"] = "games"
+        overrides["roblox.com"] = "education"
+        r_new = await proxy.resolve_wire_test_query("play.new-game-portal.example.net", DNS_TYPE_A)
+        self.assertEqual(r_new["wireResponse"]["rcodeLabel"], "NXDOMAIN")
+        r_reassigned = await proxy.resolve_wire_test_query("roblox.com", DNS_TYPE_A)
+        self.assertEqual(r_reassigned["wireResponse"]["rcodeLabel"], "NOERROR")
 
 
 class TestSystemDnsAndDohEnforcer(unittest.TestCase):
@@ -1395,7 +1543,10 @@ class TestStrictDeviceLockdown(unittest.TestCase):
                 process_iter_fn=lambda _attrs: [],
             )
             by_exe = {d["executableName"]: d for d in discovered}
-            self.assertNotIn("notepad.exe", by_exe)
+            self.assertIn("notepad.exe", by_exe)
+            self.assertEqual(by_exe["notepad.exe"]["appId"], "app-notepad")
+            self.assertEqual(by_exe["notepad.exe"]["category"], "Học tập")
+            self.assertTrue(bool(by_exe["notepad.exe"]["sha256"]))
             self.assertNotIn("calc.exe", by_exe)
             self.assertNotIn("mspaint.exe", by_exe)
             self.assertIn("chrome.exe", by_exe)
@@ -1655,6 +1806,183 @@ class TestStrictDeviceLockdown(unittest.TestCase):
                 self.assertTrue(store.get_policy().limitPausedToday)
             finally:
                 store.close()
+
+    def test_set_locked_by_parent_false_auto_resumes_limit_when_time_remains(self) -> None:
+        from ogk_agent.local_store import AgentLocalStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AgentLocalStore(Path(tmp) / "agent_unlock_resume.db")
+            try:
+                policy = store.get_policy()
+                policy.scheduleMatrix = [[True for _ in range(48)] for _ in range(7)]
+                policy.weekdayLimitMinutes = 90
+                policy.weekendLimitMinutes = 90
+                policy.dailyLimitMinutes = 90
+                policy.usedMinutesToday = 10
+                policy.lockedByParent = True
+                policy.limitPausedToday = True
+                store.save_policy(policy, signature_valid=True)
+
+                store.set_locked_by_parent(False)
+                state_after = store.get_state_row()
+                self.assertEqual(int(state_after["locked_by_parent"]), 0)
+                self.assertEqual(int(state_after["schedule_locked"]), 0)
+                self.assertEqual(int(state_after["quota_locked"]), 0)
+                self.assertFalse(store.get_policy().limitPausedToday)
+            finally:
+                store.close()
+
+    def test_save_policy_schedule_lock_sets_notice_and_telemetry_immediately(self) -> None:
+        from ogk_agent.local_store import AgentLocalStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AgentLocalStore(Path(tmp) / "agent_sched_immediate.db")
+            try:
+                policy = store.get_policy()
+                policy.limitPausedToday = False
+                policy.scheduleMatrix = [[False for _ in range(48)] for _ in range(7)]
+                policy.policyVersion += 1
+                store.save_policy(policy, signature_valid=True)
+
+                state_locked = store.get_state_row()
+                self.assertEqual(int(state_locked["schedule_locked"]), 1)
+                notice = store.get_active_notice()
+                self.assertIsNotNone(notice)
+                assert notice is not None
+                self.assertTrue(notice.id.startswith("sched-"))
+                events = store.get_unsynced_events(limit=20)
+                self.assertTrue(any(ev.eventType == "schedule_locked" for ev in events))
+
+                policy.scheduleMatrix = [[True for _ in range(48)] for _ in range(7)]
+                policy.policyVersion += 1
+                store.save_policy(policy, signature_valid=True)
+
+                state_unlocked = store.get_state_row()
+                self.assertEqual(int(state_unlocked["schedule_locked"]), 0)
+                self.assertIsNone(store.get_active_notice())
+                events_after = store.get_unsynced_events(limit=20)
+                self.assertTrue(any(ev.eventType == "schedule_unlocked" for ev in events_after))
+            finally:
+                store.close()
+
+
+    def test_repeated_web_toggles_and_domain_add_apply_immediately_in_proxy(self) -> None:
+        from ogk_agent.config import AgentSettings
+        from ogk_agent.dns_proxy import DNS_TYPE_A, LocalDnsProxyServer
+        from ogk_agent.local_store import AgentLocalStore
+        from ogk_agent.sync_worker import AgentSyncWorker, build_dns_policy_from_store
+        from ogk_shared.schemas import DomainCatalogRuleOverrideSchema, WebPolicy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AgentLocalStore(Path(tmp) / "agent_repeat_web.db")
+            try:
+                settings = AgentSettings(OGK_LOCAL_TOKEN="test-local-token")
+                proxy = LocalDnsProxyServer(
+                    policy_provider=lambda: build_dns_policy_from_store(store, settings)
+                )
+
+                def _set_social_and_eval(social_policy: WebPolicy, domain: str = "www.facebook.com") -> str:
+                    p = store.get_policy()
+                    updated_cats = [
+                        c.model_copy(update={"policy": social_policy})
+                        if c.id == "social"
+                        else c
+                        for c in p.webCategories
+                    ]
+                    next_bundle = p.model_copy(
+                        update={
+                            "policyVersion": p.policyVersion + 1,
+                            "webCategories": updated_cats,
+                        }
+                    )
+                    store.save_policy(next_bundle, signature_valid=True)
+                    return proxy.evaluate_domain(domain, DNS_TYPE_A)["action"]
+
+                # Multiple consecutive toggles: block -> allow -> block -> limit -> block
+                self.assertEqual(_set_social_and_eval(WebPolicy.BLOCK), "block")
+                self.assertEqual(_set_social_and_eval(WebPolicy.ALLOW), "allow")
+                self.assertEqual(_set_social_and_eval(WebPolicy.BLOCK), "block")
+                self.assertEqual(_set_social_and_eval(WebPolicy.LIMIT), "allow")
+                self.assertEqual(_set_social_and_eval(WebPolicy.BLOCK), "block")
+
+                # Adding a brand-new domain into blocked group 'games' applies immediately (exact + subdomain)
+                cur = store.get_policy()
+                with_override = cur.model_copy(
+                    update={
+                        "policyVersion": cur.policyVersion + 1,
+                        "domainCatalogOverrides": [
+                            DomainCatalogRuleOverrideSchema(
+                                domain="new-game-portal.example.net",
+                                categoryId="games",
+                                note="Custom game site",
+                                deleted=False,
+                            ),
+                            DomainCatalogRuleOverrideSchema(
+                                domain="roblox.com",
+                                categoryId="education",
+                                note="Re-assigned to education",
+                                deleted=False,
+                            ),
+                        ],
+                    }
+                )
+                self.assertNotEqual(
+                    AgentSyncWorker._dns_policy_signature(cur),
+                    AgentSyncWorker._dns_policy_signature(with_override),
+                )
+                store.save_policy(with_override, signature_valid=True)
+                self.assertEqual(
+                    proxy.evaluate_domain("new-game-portal.example.net", DNS_TYPE_A)["action"],
+                    "block",
+                )
+                self.assertEqual(
+                    proxy.evaluate_domain("play.new-game-portal.example.net", DNS_TYPE_A)["action"],
+                    "block",
+                )
+                self.assertEqual(
+                    proxy.evaluate_domain("roblox.com", DNS_TYPE_A)["action"],
+                    "allow",
+                )
+            finally:
+                store.close()
+
+    def test_notepad_discovery_retains_multi_variant_hashes(self) -> None:
+        from ogk_agent.process_monitor import discover_installed_and_running_apps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "sys32"
+            dir_b = Path(tmp) / "store"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            np_a = dir_a / "notepad.exe"
+            np_b = dir_b / "notepad.exe"
+            np_a.write_bytes(b"CLASSIC-SYSTEM32-NOTEPAD" * 10)
+            np_b.write_bytes(b"WINDOWS11-STORE-NOTEPAD" * 10)
+            np_a.chmod(0o755)
+            np_b.chmod(0o755)
+            sha_a = compute_file_sha256(np_a)
+            sha_b = compute_file_sha256(np_b)
+            assert sha_a and sha_b and sha_a != sha_b
+
+            discovered = discover_installed_and_running_apps(
+                extra_search_dirs=[dir_a, dir_b],
+                process_iter_fn=lambda _attrs: [_FakeProcess(7100, "notepad.exe", str(np_b))],
+            )
+            np_entry = next(
+                (item for item in discovered if item["executableName"] == "notepad.exe"),
+                None,
+            )
+            self.assertIsNotNone(np_entry)
+            assert np_entry is not None
+            self.assertEqual(np_entry["appId"], "app-notepad")
+            self.assertEqual(np_entry["category"], "Học tập")
+            self.assertTrue(np_entry["running"])
+            all_shas = {np_entry.get("sha256"), *np_entry.get("extraSha256s", [])}
+            all_paths = {np_entry.get("executablePath"), *np_entry.get("extraExecutablePaths", [])}
+            self.assertIn(sha_a, all_shas)
+            self.assertIn(sha_b, all_shas)
+            self.assertIn(str(np_a), all_paths)
+            self.assertIn(str(np_b), all_paths)
 
 
 if __name__ == "__main__":

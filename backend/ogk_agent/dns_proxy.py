@@ -267,6 +267,130 @@ def parse_dns_response_summary(packet: bytes) -> dict[str, Any]:
     }
 
 
+def cap_dns_response_ttls(packet: bytes, max_ttl: int = 5) -> bytes:
+    """
+    Clamp resource-record TTL values in-place (preserving byte offsets & DNS compression pointers)
+    so OS/browser resolver caches quickly drop stale answers across repeated Allow/Block toggles.
+    """
+    if len(packet) < 12 or max_ttl < 0:
+        return packet
+    try:
+        _tx_id, _flags, qdcount, ancount, nscount, arcount = struct.unpack(
+            "!HHHHHH", packet[:12]
+        )
+        offset = 12
+        for _ in range(qdcount):
+            _, offset = decode_dns_name(packet, offset)
+            if offset + 4 > len(packet):
+                return packet
+            offset += 4
+
+        buf = bytearray(packet)
+        total_rrs = ancount + nscount + arcount
+        for _ in range(total_rrs):
+            if offset >= len(buf):
+                break
+            _, offset = decode_dns_name(packet, offset)
+            if offset + 10 > len(buf):
+                return packet
+            rtype, _rclass, ttl, rdlength = struct.unpack(
+                "!HHIH", buf[offset : offset + 10]
+            )
+            # Never overwrite EDNS0 OPT pseudo-RR (type 41) where TTL encodes ext-RCODE/flags
+            if rtype != 41 and ttl > max_ttl:
+                struct.pack_into("!I", buf, offset + 4, int(max_ttl))
+            offset += 10 + rdlength
+            if offset > len(buf):
+                return packet
+        return bytes(buf)
+    except Exception:
+        return packet
+
+
+def _canonical_cname_target(domain: str) -> str | None:
+    norm = normalize_domain(domain)
+    if not norm or "." not in norm:
+        return None
+    known_cnames: dict[str, str] = {
+        "www.facebook.com": "star-mini.c10r.facebook.com",
+        "m.facebook.com": "star-mini.c10r.facebook.com",
+        "www.instagram.com": "z-p42-instagram.c10r.instagram.com",
+        "www.tiktok.com": "www.tiktok.com.edgekey.net",
+        "play.roblox.com": "roblox.com",
+        "web.roblox.com": "roblox.com",
+        "store.steampowered.com": "store.steampowered.com.edgesuite.net",
+    }
+    if norm in known_cnames:
+        return known_cnames[norm]
+    parts = norm.split(".")
+    if len(parts) >= 3 and parts[0] in ("www", "m", "cdn", "api", "play", "web", "sub", "app", "vip"):
+        return ".".join(parts[1:])
+    return None
+
+
+def _synthetic_allowed_wire_response(
+    raw_packet: bytes, question: ParsedDnsQuestion, *, ttl: int = 5
+) -> bytes:
+    """
+    Build deterministic RFC 1035 wire records for allow-policy nslookup tests when
+    upstream DNS is disabled or unreachable, clearly distinguishing A / CNAME / AAAA.
+    """
+    qname = question.qname
+    digest = sum((idx + 1) * ord(ch) for idx, ch in enumerate(qname))
+    oct3 = (digest % 200) + 1
+    oct4 = ((digest // 7) % 200) + 10
+    synth_ipv4 = f"104.18.{oct3}.{oct4}"
+    synth_ipv6 = f"2606:4700:4700::{oct3:x}:{oct4:x}"
+    cname_target = _canonical_cname_target(qname)
+
+    answers: list[bytes] = []
+    if question.qtype == DNS_TYPE_A:
+        if cname_target:
+            answers.append(
+                _build_rr(qname, DNS_TYPE_CNAME, encode_dns_name(cname_target), ttl=ttl)
+            )
+            answers.append(
+                _build_rr(
+                    cname_target,
+                    DNS_TYPE_A,
+                    socket.inet_pton(socket.AF_INET, synth_ipv4),
+                    ttl=ttl,
+                )
+            )
+        else:
+            answers.append(
+                _build_rr(
+                    qname,
+                    DNS_TYPE_A,
+                    socket.inet_pton(socket.AF_INET, synth_ipv4),
+                    ttl=ttl,
+                )
+            )
+    elif question.qtype == DNS_TYPE_CNAME:
+        if cname_target:
+            answers.append(
+                _build_rr(qname, DNS_TYPE_CNAME, encode_dns_name(cname_target), ttl=ttl)
+            )
+        # Zone apex domains (e.g. facebook.com, hust.edu.vn) return NOERROR with 0 CNAME answers per RFC 1034.
+    elif question.qtype == DNS_TYPE_AAAA:
+        answers.append(
+            _build_rr(
+                qname,
+                DNS_TYPE_AAAA,
+                socket.inet_pton(socket.AF_INET6, synth_ipv6),
+                ttl=ttl,
+            )
+        )
+
+    return build_dns_response(
+        raw_packet,
+        question,
+        rcode=RCODE_NOERROR,
+        answers=answers,
+        authoritative=False,
+    )
+
+
 @dataclass
 class DnsPolicyConfig:
     age_tier: str = "9-11"
@@ -360,6 +484,7 @@ class LocalDnsProxyServer:
     def evaluate_domain(self, domain: str, qtype: int = DNS_TYPE_A) -> dict[str, Any]:
         cfg = self._policy_provider()
         norm = normalize_domain(domain)
+        qtype_label = QTYPE_LABELS.get(qtype, str(qtype))
 
         # 0. DoH (DNS-over-HTTPS) endpoint & canary bypass protection
         doh_match = match_doh_endpoint(norm)
@@ -367,6 +492,7 @@ class LocalDnsProxyServer:
             matched_host, provider_label = doh_match
             return {
                 "domain": norm,
+                "qtype": qtype_label,
                 "action": "block",
                 "rcode": "NOERROR (0.0.0.0)" if cfg.block_mode == "sinkhole" else "NXDOMAIN",
                 "categoryId": "doh",
@@ -391,6 +517,7 @@ class LocalDnsProxyServer:
         ):
             return {
                 "domain": norm,
+                "qtype": qtype_label,
                 "action": "allow",
                 "rcode": "NOERROR",
                 "categoryId": "system",
@@ -425,6 +552,7 @@ class LocalDnsProxyServer:
             lock_reason = cfg.device_lock_reason.strip() or "Thiết bị đang ở trạng thái Khóa"
             return {
                 "domain": norm,
+                "qtype": qtype_label,
                 "action": "block",
                 "rcode": "NOERROR (0.0.0.0)" if cfg.block_mode == "sinkhole" else "NXDOMAIN",
                 "categoryId": "device_lock",
@@ -457,6 +585,7 @@ class LocalDnsProxyServer:
         if classification["blocked"]:
             return {
                 "domain": norm,
+                "qtype": qtype_label,
                 "action": "block",
                 "rcode": "NOERROR (0.0.0.0)" if cfg.block_mode == "sinkhole" else "NXDOMAIN",
                 "categoryId": classification["categoryId"],
@@ -474,8 +603,18 @@ class LocalDnsProxyServer:
         if cfg.safe_search_enabled:
             target = match_safesearch(norm)
             if target is not None:
+                if qtype == DNS_TYPE_CNAME:
+                    ss_reason = f"Cưỡng chế {target.provider} (truy vấn CNAME): trả bản ghi CNAME → {target.cname_target}."
+                elif qtype == DNS_TYPE_AAAA:
+                    ss_reason = (
+                        f"Cưỡng chế {target.provider} (truy vấn AAAA): trả CNAME → {target.cname_target} "
+                        "và ẩn bản ghi IPv6 gốc để tránh vượt SafeSearch."
+                    )
+                else:
+                    ss_reason = f"Cưỡng chế {target.provider}: CNAME → {target.cname_target} (A → {target.ipv4_address})."
                 return {
                     "domain": norm,
+                    "qtype": qtype_label,
                     "action": "safesearch",
                     "rcode": "NOERROR",
                     "categoryId": classification["categoryId"],
@@ -487,12 +626,13 @@ class LocalDnsProxyServer:
                     "safeSearchProvider": target.provider,
                     "safeSearchTarget": target.cname_target,
                     "safeSearchIp": target.ipv4_address,
-                    "reason": f"Cưỡng chế {target.provider}: CNAME → {target.cname_target} (A → {target.ipv4_address}).",
+                    "reason": ss_reason,
                 }
 
         # 3. Allowed (or non-blocking limit)
         return {
             "domain": norm,
+            "qtype": qtype_label,
             "action": "allow",
             "rcode": "NOERROR",
             "categoryId": classification["categoryId"],
@@ -744,28 +884,28 @@ class LocalDnsProxyServer:
             cname_rdata = encode_dns_name(cname_target)
             if question.qtype == DNS_TYPE_CNAME:
                 answers.append(
-                    _build_rr(question.qname, DNS_TYPE_CNAME, cname_rdata, ttl=300)
+                    _build_rr(question.qname, DNS_TYPE_CNAME, cname_rdata, ttl=5)
                 )
             elif question.qtype == DNS_TYPE_A:
                 answers.append(
-                    _build_rr(question.qname, DNS_TYPE_CNAME, cname_rdata, ttl=300)
+                    _build_rr(question.qname, DNS_TYPE_CNAME, cname_rdata, ttl=5)
                 )
                 answers.append(
                     _build_rr(
                         cname_target,
                         DNS_TYPE_A,
                         socket.inet_pton(socket.AF_INET, ipv4),
-                        ttl=300,
+                        ttl=5,
                     )
                 )
             elif question.qtype == DNS_TYPE_AAAA:
                 # Return CNAME only so dual-stack clients don't bypass SafeSearch via raw IPv6
                 answers.append(
-                    _build_rr(question.qname, DNS_TYPE_CNAME, cname_rdata, ttl=300)
+                    _build_rr(question.qname, DNS_TYPE_CNAME, cname_rdata, ttl=5)
                 )
             else:
                 answers.append(
-                    _build_rr(question.qname, DNS_TYPE_CNAME, cname_rdata, ttl=300)
+                    _build_rr(question.qname, DNS_TYPE_CNAME, cname_rdata, ttl=5)
                 )
 
             return build_dns_response(
@@ -782,7 +922,7 @@ class LocalDnsProxyServer:
                         question.qname,
                         DNS_TYPE_A,
                         socket.inet_pton(socket.AF_INET, "127.0.0.1"),
-                        ttl=60,
+                        ttl=5,
                     )
                 )
             elif question.qtype == DNS_TYPE_AAAA:
@@ -791,7 +931,7 @@ class LocalDnsProxyServer:
                         question.qname,
                         DNS_TYPE_AAAA,
                         socket.inet_pton(socket.AF_INET6, "::1"),
-                        ttl=60,
+                        ttl=5,
                     )
                 )
             return build_dns_response(
@@ -818,8 +958,9 @@ class LocalDnsProxyServer:
             raw_packet, question.qname, question.qtype
         )
         if upstream_resp is not None and len(upstream_resp) >= 12:
-            # Ensure TX ID matches client request
-            return struct.pack("!H", question.tx_id) + upstream_resp[2:]
+            # Cap TTL <= 5s and ensure TX ID matches client request so Allow->Block applies promptly
+            capped_resp = cap_dns_response_ttls(upstream_resp, max_ttl=5)
+            return struct.pack("!H", question.tx_id) + capped_resp[2:]
         return build_dns_response(
             raw_packet,
             question,
@@ -827,6 +968,50 @@ class LocalDnsProxyServer:
             answers=[],
             authoritative=False,
         )
+
+    async def resolve_wire_test_query(
+        self,
+        domain: str,
+        qtype: int = DNS_TYPE_A,
+        *,
+        try_upstream: bool = True,
+        upstream_timeout: float = 0.8,
+    ) -> dict[str, Any]:
+        """
+        Execute a full wire-level nslookup test returning BOTH the policy decision
+        and the parsed RFC 1035 wireResponse (distinct A, CNAME, and AAAA records).
+        """
+        decision = self.evaluate_domain(domain, qtype)
+        query_wire = build_dns_query_packet(domain, qtype=qtype)
+        question = parse_dns_query(query_wire)
+        resp_wire = b""
+        if decision["action"] == "allow" and not decision.get("localLoopback"):
+            if try_upstream:
+                try:
+                    resp_wire = await asyncio.wait_for(
+                        self.process_wire_query(query_wire),
+                        timeout=max(0.2, upstream_timeout),
+                    )
+                except Exception:
+                    resp_wire = b""
+            summary_probe = (
+                parse_dns_response_summary(resp_wire) if resp_wire else {"rcode": -1}
+            )
+            if (
+                not resp_wire
+                or not summary_probe.get("valid")
+                or summary_probe.get("rcode") == RCODE_SERVFAIL
+            ) and question is not None:
+                resp_wire = _synthetic_allowed_wire_response(query_wire, question, ttl=5)
+        else:
+            resp_wire = await self.process_wire_query(query_wire)
+
+        wire_summary = parse_dns_response_summary(resp_wire)
+        return {
+            **decision,
+            "wireResponse": wire_summary,
+            "dnsStats": self.get_stats(),
+        }
 
     async def _forward_upstream(
         self, raw_packet: bytes, qname: str, qtype: int

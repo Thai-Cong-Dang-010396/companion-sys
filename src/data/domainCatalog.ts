@@ -585,6 +585,7 @@ export function matchDohEndpoint(
 
 export interface DnsTestDecision {
   domain: string;
+  qtype?: 'A' | 'AAAA' | 'CNAME';
   action: 'allow' | 'block' | 'safesearch';
   rcode: string;
   categoryId: WebCategoryId | 'doh';

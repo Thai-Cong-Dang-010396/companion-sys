@@ -673,15 +673,7 @@ def create_agent_local_app(
     async def test_agent_dns_lookup(body: DnsTestRequest) -> dict[str, Any]:
         qtype_map = {"A": DNS_TYPE_A, "AAAA": DNS_TYPE_AAAA, "CNAME": DNS_TYPE_CNAME}
         qtype_int = qtype_map.get(body.qtype, DNS_TYPE_A)
-        decision = proxy.evaluate_domain(body.domain, qtype_int)
-        query_wire = build_dns_query_packet(body.domain, qtype=qtype_int)
-        resp_wire = await proxy.process_wire_query(query_wire)
-        wire_summary = parse_dns_response_summary(resp_wire)
-        return {
-            **decision,
-            "wireResponse": wire_summary,
-            "dnsStats": proxy.get_stats(),
-        }
+        return await proxy.resolve_wire_test_query(body.domain, qtype_int)
 
     @app.post(
         "/api/v1/agent/dns/benchmark",

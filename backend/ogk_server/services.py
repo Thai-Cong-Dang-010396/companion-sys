@@ -809,11 +809,28 @@ def sync_discovered_apps_for_device(
             continue
         exe_path = (item.executablePath or "").strip() or None
         sha = (item.sha256 or "").strip().lower() or None
+        extra_paths = [
+            str(p).strip()
+            for p in (getattr(item, "extraExecutablePaths", None) or [])
+            if str(p).strip()
+        ]
+        extra_shas = [
+            str(s).strip().lower()
+            for s in (getattr(item, "extraSha256s", None) or [])
+            if str(s).strip()
+        ]
+        item_paths = list(
+            dict.fromkeys(([exe_path] if exe_path else []) + extra_paths)
+        )
+        item_shas = list(
+            dict.fromkeys(([sha] if sha else []) + extra_shas)
+        )
 
         matched: DeviceAppRule | None = by_id.get(item.appId)
-        if matched is None and sha:
+        if matched is None and item_shas:
             for r in existing_rows:
-                if sha in _row_hashes(r):
+                row_hashes = set(_row_hashes(r))
+                if any(h in row_hashes for h in item_shas):
                     matched = r
                     break
         if matched is None:
@@ -839,17 +856,17 @@ def sync_discovered_apps_for_device(
                 else list(dict.fromkeys([*_row_exes(matched), exe_name]))
             )
             hashes = (
-                ([sha] if sha else [])
+                item_shas
                 if was_seed
                 else list(
-                    dict.fromkeys(_row_hashes(matched) + ([sha] if sha else []))
+                    dict.fromkeys(_row_hashes(matched) + item_shas)
                 )
             )
             paths = (
-                ([exe_path] if exe_path else [])
+                item_paths
                 if was_seed
                 else list(
-                    dict.fromkeys(([exe_path] if exe_path else []) + _row_paths(matched))
+                    dict.fromkeys(item_paths + _row_paths(matched))
                 )
             )
             next_name = (item.name or matched.name) if was_seed else matched.name
@@ -934,9 +951,9 @@ def sync_discovered_apps_for_device(
                 enabled=True,
                 icon_type=(item.iconType or "other")[:24],
                 executables_json=json.dumps([exe_name], ensure_ascii=False),
-                sha256_hashes_json=json.dumps([sha] if sha else [], ensure_ascii=False),
+                sha256_hashes_json=json.dumps(item_shas, ensure_ascii=False),
                 executable_paths_json=json.dumps(
-                    [exe_path] if exe_path else [], ensure_ascii=False
+                    item_paths, ensure_ascii=False
                 ),
                 source="os_discovery",
                 running_now=next_running,
